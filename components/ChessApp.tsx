@@ -174,6 +174,9 @@ export function ChessApp() {
     moves: [],
   });
   const activeLangRef = useRef<string>('it');
+  const clockOffsetMsRef = useRef<number>(0);
+  const pendingPresenceSentAtRef = useRef<number>(0);
+  const prevProfileSeenAtRef = useRef<number>(0);
   const [optimisticMoves, setOptimisticMoves] = useState<QueuedMoveEntry[]>([]);
   const optimisticMovesRef = useRef<QueuedMoveEntry[]>([]);
   const pendingCommitQueueRef = useRef<QueuedMoveEntry[]>([]);
@@ -410,7 +413,20 @@ export function ChessApp() {
         setProfile(prof);
         setLoadedProfileUid(uid);
         if (typeof prof?.lastSeenAtMs === 'number') {
-          setClockOffsetMs(prof.lastSeenAtMs - Date.now());
+          const seenAt = prof.lastSeenAtMs;
+          const sentAt = pendingPresenceSentAtRef.current;
+          const now = Date.now();
+          if (seenAt !== prevProfileSeenAtRef.current && sentAt > 0 && now - sentAt < 5000) {
+            prevProfileSeenAtRef.current = seenAt;
+            pendingPresenceSentAtRef.current = 0;
+            const midpoint = Math.round((sentAt + now) / 2);
+            const rawOffset = seenAt - midpoint;
+            const boundedOffset = Math.abs(rawOffset) > 2000 && Math.abs(rawOffset) < 86400000 * 30 ? rawOffset : 0;
+            clockOffsetMsRef.current = boundedOffset;
+            setClockOffsetMs(boundedOffset);
+          } else {
+            prevProfileSeenAtRef.current = seenAt;
+          }
         }
       },
       handleListenerError
@@ -437,6 +453,7 @@ export function ChessApp() {
 
     const markOnline = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      pendingPresenceSentAtRef.current = Date.now();
       void setPresence(uid, true).catch(() => {});
     };
 
@@ -444,6 +461,7 @@ export function ChessApp() {
       void setPresence(uid, false).catch(() => {});
     };
 
+    pendingPresenceSentAtRef.current = Date.now();
     void setPresence(uid, true).catch((err: Error) =>
       setRuntimeFatalError(err)
     );
@@ -835,7 +853,8 @@ export function ChessApp() {
     });
 
     const tick = () => {
-      const elapsed = Math.max(0, Date.now() - clockLastMoveAt);
+      const syncedNow = Date.now() + clockOffsetMsRef.current;
+      const elapsed = Math.max(0, syncedNow - clockLastMoveAt);
       const nextW = clockTurn === 'w' ? Math.max(0, clockBaseWhiteMs - elapsed) : clockBaseWhiteMs;
       const nextB = clockTurn === 'b' ? Math.max(0, clockBaseBlackMs - elapsed) : clockBaseBlackMs;
       setLiveClock({ gameId: clockGameId, w: nextW, b: nextB });
@@ -1141,9 +1160,12 @@ export function ChessApp() {
           continue;
         }
 
-        const baseMoves = movesSnap.gameId === docSnap.id ? movesSnap.moves : [];
+        const baseMoves =
+          movesSnap.gameId === docSnap.id
+            ? movesSnap.moves.slice(0, docSnap.movesCount)
+            : [];
         let commitGame = assembleGameState(docSnap, baseMoves, []);
-        let expectedMovesCount = Math.max(baseMoves.length, docSnap.movesCount);
+        let expectedMovesCount = docSnap.movesCount;
 
         const cachedFlush = lastCommittedInFlushRef.current;
         if (
@@ -1184,7 +1206,8 @@ export function ChessApp() {
           expectedMovesCount >= 1 &&
           commitGame.lastMoveAt > 0
         ) {
-          const elapsed = Math.max(0, Date.now() - commitGame.lastMoveAt);
+          const syncedNow = Date.now() + clockOffsetMsRef.current;
+          const elapsed = Math.max(0, syncedNow - commitGame.lastMoveAt);
           if (commitGame.turn === 'w') {
             liveWhiteMs = Math.max(0, commitGame.whiteTimeMs - elapsed);
           } else {
@@ -1209,6 +1232,9 @@ export function ChessApp() {
 
           if (!res.ok) {
             lastLocallyPlayedMoveRef.current = null;
+            if (lastCommittedInFlushRef.current?.gameId === item.gameId) {
+              lastCommittedInFlushRef.current = null;
+            }
             pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
               (q) => q.gameId !== item.gameId
             );
@@ -1245,6 +1271,9 @@ export function ChessApp() {
         } catch (err) {
           pendingCommitQueueRef.current.shift();
           lastLocallyPlayedMoveRef.current = null;
+          if (lastCommittedInFlushRef.current?.gameId === item.gameId) {
+            lastCommittedInFlushRef.current = null;
+          }
           pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
             (q) => q.gameId !== item.gameId
           );
@@ -1277,8 +1306,7 @@ export function ChessApp() {
         return;
       }
 
-      const subMovesLen = movesSnap.gameId === gameId ? movesSnap.moves.length : 0;
-      const committedCount = Math.max(docSnap.movesCount, subMovesLen);
+      const committedCount = docSnap.movesCount;
       const pendingAhead = existingQueued.filter((q) => q.ply > docSnap.movesCount);
       const latestAhead =
         pendingAhead.length > 0 ? pendingAhead[pendingAhead.length - 1] : null;

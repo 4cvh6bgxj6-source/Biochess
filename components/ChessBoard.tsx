@@ -1389,7 +1389,11 @@ export function ChessBoard({
       )}
 
       {pendingPromotion && (
-        <div className="absolute inset-0 z-30 bg-black/70 rounded flex items-center justify-center p-4">
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-30 bg-black/70 rounded flex items-center justify-center p-4"
+        >
           <div className="bg-[#262421] border border-[#3C3A36] rounded-md p-4 shadow-2xl max-w-xs w-full">
             <p className="text-sm font-semibold text-white text-center mb-3">
               {promoText.title}
