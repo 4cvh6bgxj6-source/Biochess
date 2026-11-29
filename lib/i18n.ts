@@ -67,6 +67,12 @@ export interface UiDictionary {
   inviteLink: string;
   copiedLink: string;
   noOnlinePlayers: string;
+  searchPlayersBtn: string;
+  searchingPlayers: string;
+  noActivePlayersBotPrompt: string;
+  playWithBotsBtn: string;
+  inviteChallengeTitle: string;
+  opponentOnlineLabel: string;
   available: string;
   inGame: string;
   queueStatus: string;
@@ -297,7 +303,14 @@ const IT: UiDictionary = {
   inviteLink: 'Link invito',
   copiedLink: 'Link copiato',
   noOnlinePlayers:
-    'Nessun altro giocatore online ora. Scrivi un username sopra o allenati con Bot e Coach.',
+    'Nessun altro giocatore online ora. Premi Ricerca giocatori o allenati con Bot e Coach.',
+  searchPlayersBtn: 'Ricerca giocatori',
+  searchingPlayers: 'Ricerca giocatori attivi...',
+  noActivePlayersBotPrompt:
+    'Siamo spiacenti, non c’è nessun giocatore attivo in questo momento. Vuole giocare con i bot?',
+  playWithBotsBtn: 'Gioca con i bot',
+  inviteChallengeTitle: 'Invito diretto',
+  opponentOnlineLabel: 'Avversario online',
   available: 'Disponibile',
   inGame: 'In partita',
   queueStatus: 'In coda',
@@ -539,7 +552,14 @@ const EN: UiDictionary = {
   inviteLink: 'Invite link',
   copiedLink: 'Link copied',
   noOnlinePlayers:
-    'No other players online right now. Enter a username above or train with Bots & Coaches.',
+    'No other players online right now. Press Search players or train with Bots & Coaches.',
+  searchPlayersBtn: 'Search players',
+  searchingPlayers: 'Searching active players...',
+  noActivePlayersBotPrompt:
+    'Sorry, there are no active players right now. Would you like to play against bots?',
+  playWithBotsBtn: 'Play with bots',
+  inviteChallengeTitle: 'Direct invite',
+  opponentOnlineLabel: 'Online opponent',
   available: 'Available',
   inGame: 'In game',
   queueStatus: 'Queue',
@@ -782,7 +802,14 @@ const ES: UiDictionary = {
   inviteLink: 'Enlace de invitación',
   copiedLink: 'Enlace copiado',
   noOnlinePlayers:
-    'No hay otros jugadores en línea ahora. Escribe un usuario arriba o entrena con Bots y Coach.',
+    'No hay otros jugadores en línea ahora. Pulsa Buscar jugadores o entrena con Bots y Coach.',
+  searchPlayersBtn: 'Buscar jugadores',
+  searchingPlayers: 'Buscando jugadores activos...',
+  noActivePlayersBotPrompt:
+    'Lo sentimos, no hay ningún jugador activo en este momento. ¿Quieres jugar contra los bots?',
+  playWithBotsBtn: 'Jugar con bots',
+  inviteChallengeTitle: 'Invitación directa',
+  opponentOnlineLabel: 'Rival en línea',
   available: 'Disponible',
   inGame: 'En partida',
   queueStatus: 'En cola',
@@ -1022,7 +1049,14 @@ const FR: UiDictionary = {
   inviteLink: 'Lien d’invitation',
   copiedLink: 'Lien copié',
   noOnlinePlayers:
-    'Aucun joueur en ligne pour le moment. Entrez un pseudo ci-dessus ou jouez contre les Bots.',
+    'Aucun joueur en ligne pour le moment. Appuyez sur Rechercher des joueurs ou jouez contre les Bots.',
+  searchPlayersBtn: 'Rechercher des joueurs',
+  searchingPlayers: 'Recherche de joueurs actifs...',
+  noActivePlayersBotPrompt:
+    'Désolé, aucun joueur n’est actif pour le moment. Voulez-vous jouer contre les bots ?',
+  playWithBotsBtn: 'Jouer contre les bots',
+  inviteChallengeTitle: 'Invitation directe',
+  opponentOnlineLabel: 'Adversaire en ligne',
   available: 'Disponible',
   inGame: 'En partie',
   queueStatus: 'En attente',
@@ -1255,7 +1289,14 @@ const DE: UiDictionary = {
   inviteLink: 'Einladungslink',
   copiedLink: 'Link kopiert',
   noOnlinePlayers:
-    'Gerade keine anderen Spieler online. Gib oben einen Namen ein oder trainiere gegen Bots.',
+    'Gerade keine anderen Spieler online. Klicke auf Spieler suchen oder trainiere gegen Bots.',
+  searchPlayersBtn: 'Spieler suchen',
+  searchingPlayers: 'Suche aktive Spieler...',
+  noActivePlayersBotPrompt:
+    'Es tut uns leid, momentan ist kein Spieler aktiv. Möchtest du gegen Bots spielen?',
+  playWithBotsBtn: 'Gegen Bots spielen',
+  inviteChallengeTitle: 'Direkte Einladung',
+  opponentOnlineLabel: 'Online-Gegner',
   available: 'Verfügbar',
   inGame: 'Im Spiel',
   queueStatus: 'Warteschlange',
@@ -1487,7 +1528,14 @@ const PT: UiDictionary = {
   inviteLink: 'Link de convite',
   copiedLink: 'Link copiado',
   noOnlinePlayers:
-    'Nenhum jogador online agora. Digite um usuário acima ou treine com Bots e Coaches.',
+    'Nenhum jogador online agora. Clique em Procurar jogadores ou treine com Bots e Coaches.',
+  searchPlayersBtn: 'Procurar jogadores',
+  searchingPlayers: 'Procurando jogadores ativos...',
+  noActivePlayersBotPrompt:
+    'Desculpe, não há nenhum jogador ativo no momento. Quer jogar contra os bots?',
+  playWithBotsBtn: 'Jogar com bots',
+  inviteChallengeTitle: 'Convite direto',
+  opponentOnlineLabel: 'Adversário online',
   available: 'Disponível',
   inGame: 'Em jogo',
   queueStatus: 'Na fila',
@@ -1714,7 +1762,14 @@ const RU: UiDictionary = {
   onlinePlayers: 'Игроки онлайн',
   inviteLink: 'Ссылка-приглашение',
   copiedLink: 'Скопировано',
-  noOnlinePlayers: 'Никого нет онлайн. Введите ник выше или сыграйте с ботом.',
+  noOnlinePlayers: 'Никого нет онлайн. Нажмите «Поиск игроков» или сыграйте с ботом.',
+  searchPlayersBtn: 'Поиск игроков',
+  searchingPlayers: 'Поиск активных игроков...',
+  noActivePlayersBotPrompt:
+    'Извините, сейчас нет активных игроков. Хотите сыграть с ботами?',
+  playWithBotsBtn: 'Играть с ботами',
+  inviteChallengeTitle: 'Прямое приглашение',
+  opponentOnlineLabel: 'Соперник онлайн',
   available: 'Свободен',
   inGame: 'В игре',
   queueStatus: 'В очереди',
@@ -1921,7 +1976,13 @@ const ZH: UiDictionary = {
   onlinePlayers: '在线玩家',
   inviteLink: '邀请链接',
   copiedLink: '已复制链接',
-  noOnlinePlayers: '当前没有其他在线玩家。请在上方输入用户名或与机器人对弈。',
+  noOnlinePlayers: '当前没有其他在线玩家。点击「搜索玩家」或与机器人对弈。',
+  searchPlayersBtn: '搜索玩家',
+  searchingPlayers: '正在搜索在线玩家...',
+  noActivePlayersBotPrompt: '抱歉，目前没有活跃玩家。您想和机器人对战吗？',
+  playWithBotsBtn: '与机器人对战',
+  inviteChallengeTitle: '直接邀请',
+  opponentOnlineLabel: '在线对手',
   available: '空闲',
   inGame: '对局中',
   queueStatus: '队列中',
@@ -2129,6 +2190,13 @@ const JA: UiDictionary = {
   inviteLink: '招待リンク',
   copiedLink: 'コピー済み',
   noOnlinePlayers: '現在オンラインのプレイヤーはいません。',
+  searchPlayersBtn: 'プレイヤーを検索',
+  searchingPlayers: 'オンラインプレイヤーを検索中...',
+  noActivePlayersBotPrompt:
+    '申し訳ありませんが、現在アクティブなプレイヤーがいません。ボットと対戦しますか？',
+  playWithBotsBtn: 'ボットと対戦',
+  inviteChallengeTitle: 'ダイレクト招待',
+  opponentOnlineLabel: 'オンライン対戦相手',
   available: '待機中',
   inGame: '対局中',
   queueStatus: '待機',
@@ -2336,6 +2404,13 @@ const KO: UiDictionary = {
   inviteLink: '초대 링크',
   copiedLink: '링크 복사됨',
   noOnlinePlayers: '현재 온라인 플레이어가 없습니다.',
+  searchPlayersBtn: '플레이어 검색',
+  searchingPlayers: '활성 플레이어 검색 중...',
+  noActivePlayersBotPrompt:
+    '죄송합니다. 현재 활동 중인 플레이어가 없습니다. 봇과 대국하시겠습니까?',
+  playWithBotsBtn: '봇과 플레이',
+  inviteChallengeTitle: '직접 초대',
+  opponentOnlineLabel: '온라인 상대',
   available: '대기 중',
   inGame: '대국 중',
   queueStatus: '대기열',
@@ -2543,6 +2618,13 @@ const AR: UiDictionary = {
   inviteLink: 'رابط الدعوة',
   copiedLink: 'تم النسخ',
   noOnlinePlayers: 'لا يوجد لاعبون متصلون الآن.',
+  searchPlayersBtn: 'البحث عن لاعبين',
+  searchingPlayers: 'جارٍ البحث عن لاعبين نشطين...',
+  noActivePlayersBotPrompt:
+    'عذراً، لا يوجد أي لاعب نشط في الوقت الحالي. هل تريد اللعب ضد البوتات؟',
+  playWithBotsBtn: 'العب ضد البوتات',
+  inviteChallengeTitle: 'دعوة مباشرة',
+  opponentOnlineLabel: 'خصم متصل',
   available: 'متاح',
   inGame: 'في مباراة',
   queueStatus: 'في الانتظار',

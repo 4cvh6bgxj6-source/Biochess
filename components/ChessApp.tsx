@@ -1838,6 +1838,7 @@ export function ChessApp() {
               incomingChallenges={incomingChallenges}
               outgoingChallenges={outgoingChallenges}
               challengeError={challengeError}
+              onClearChallengeError={() => setChallengeError(null)}
               initialTargetUsername={inviteTarget}
               onSendChallenge={(toUsername, timeControl, colorPref) => {
                 if (!authUser) return;

@@ -1,11 +1,13 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Check,
   Copy,
   GraduationCap,
+  Loader2,
+  Search,
   Swords,
   Trophy,
   User,
@@ -46,6 +48,7 @@ interface LobbyViewProps {
   incomingChallenges: Challenge[];
   outgoingChallenges: Challenge[];
   challengeError: string | null;
+  onClearChallengeError?: () => void;
   onSendChallenge: (toUsername: string, timeControl: TimeControlId, colorPref: ColorPref) => void;
   onCancelChallenge: (challengeId: string) => void;
   onRespondChallenge: (challengeId: string, accept: boolean) => void;
@@ -70,17 +73,40 @@ export function LobbyView({
   incomingChallenges,
   outgoingChallenges,
   challengeError,
+  onClearChallengeError,
   onSendChallenge,
   onCancelChallenge,
   onRespondChallenge,
   onStartBotGame,
   initialTargetUsername = '',
 }: LobbyViewProps) {
-  const [targetUsername, setTargetUsername] = useState(initialTargetUsername);
   const [timeControl, setTimeControl] = useState<TimeControlId>('blitz_5_0');
   const [colorPref, setColorPref] = useState<ColorPref>('random');
   const [selectedBot, setSelectedBot] = useState<BotId>('knight');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [isSearchingPlayers, setIsSearchingPlayers] = useState(false);
+  const [noActivePlayersNotice, setNoActivePlayersNotice] = useState(false);
+  const [dismissedInvite, setDismissedInvite] = useState(false);
+
+  const searchTimerRef = useRef<number | null>(null);
+  const latestOnlinePlayersRef = useRef(onlinePlayers);
+  const latestOutgoingRef = useRef(outgoingChallenges);
+
+  useEffect(() => {
+    latestOnlinePlayersRef.current = onlinePlayers;
+  }, [onlinePlayers]);
+
+  useEffect(() => {
+    latestOutgoingRef.current = outgoingChallenges;
+  }, [outgoingChallenges]);
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
+    };
+  }, []);
 
   const colorOptions: Array<{ id: ColorPref; label: string }> = [
     { id: 'w', label: dict.colorWhite },
@@ -90,21 +116,65 @@ export function LobbyView({
 
   const myFlag = countryCodeToFlag(myProfile.country);
 
-  const matchedOpponentProfile = useMemo(() => {
-    const clean = targetUsername.trim().toLowerCase();
+  const availableOnlinePlayers = useMemo(
+    () => onlinePlayers.filter((p) => p.status === 'online'),
+    [onlinePlayers]
+  );
+
+  const activeInviteUsername = useMemo(() => {
+    if (dismissedInvite) return '';
+    const clean = initialTargetUsername.trim();
+    if (!clean) return '';
+    if (clean.toLowerCase() === myProfile.username.trim().toLowerCase()) return '';
+    return clean;
+  }, [dismissedInvite, initialTargetUsername, myProfile.username]);
+
+  const matchedInviteProfile = useMemo(() => {
+    const clean = activeInviteUsername.toLowerCase();
     if (!clean) return null;
     return (
       onlinePlayers.find((p) => p.username.toLowerCase() === clean) ||
       leaderboard.find((p) => p.username.toLowerCase() === clean) ||
       null
     );
-  }, [targetUsername, onlinePlayers, leaderboard]);
+  }, [activeInviteUsername, onlinePlayers, leaderboard]);
 
-  function handleChallengeSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = targetUsername.trim();
-    if (!trimmed) return;
-    onSendChallenge(trimmed, timeControl, colorPref);
+  function handleSearchPlayers() {
+    if (isSearchingPlayers) return;
+    onClearChallengeError?.();
+    setNoActivePlayersNotice(false);
+    setIsSearchingPlayers(true);
+
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+    }
+
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      setIsSearchingPlayers(false);
+
+      const available = latestOnlinePlayersRef.current.filter((p) => p.status === 'online');
+      if (available.length === 0) {
+        setNoActivePlayersNotice(true);
+        return;
+      }
+
+      const pendingTargets = new Set(
+        latestOutgoingRef.current.map((c) => c.to.trim().toLowerCase())
+      );
+      const candidates = available.filter(
+        (p) => !pendingTargets.has(p.username.trim().toLowerCase())
+      );
+
+      if (candidates.length === 0) {
+        return;
+      }
+
+      const sorted = [...candidates].sort(
+        (a, b) => Math.abs(a.elo - myProfile.elo) - Math.abs(b.elo - myProfile.elo)
+      );
+      onSendChallenge(sorted[0].username, timeControl, colorPref);
+    }, 350);
   }
 
   function handleCopyInviteLink() {
@@ -118,21 +188,28 @@ export function LobbyView({
   }
 
   const selectedBotDef = BOT_DEFINITIONS[selectedBot];
+  const pendingOutgoing = outgoingChallenges[0];
   const previewOpponentLabel =
     activeTab === 'bots'
       ? `${selectedBotDef.name} (${selectedBotDef.elo})`
-      : targetUsername.trim()
-        ? targetUsername.trim()
-        : dict.opponentUsername;
+      : pendingOutgoing
+        ? pendingOutgoing.to
+        : activeInviteUsername
+          ? activeInviteUsername
+          : dict.opponentOnlineLabel;
 
   const previewOpponentFlag =
     activeTab === 'bots'
       ? selectedBotDef.badgeEmoji
-      : matchedOpponentProfile?.country
-        ? countryCodeToFlag(matchedOpponentProfile.country)
-        : '';
+      : pendingOutgoing?.toCountry
+        ? countryCodeToFlag(pendingOutgoing.toCountry)
+        : matchedInviteProfile?.country
+          ? countryCodeToFlag(matchedInviteProfile.country)
+          : '';
 
   const boardOrientation = colorPref === 'b' ? 'b' : 'w';
+  const showNoActivePlayersPrompt =
+    noActivePlayersNotice && !isSearchingPlayers && availableOnlinePlayers.length === 0;
 
   return (
     <div className="max-w-[1160px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
@@ -293,24 +370,36 @@ export function LobbyView({
           <div className="p-5 space-y-5">
             {activeTab === 'challenge' && (
               <>
-                <form onSubmit={handleChallengeSubmit} className="space-y-4">
-                  <div>
-                    <label
-                      htmlFor="opponent-username"
-                      className="block text-xs font-bold text-[#C3C2C0] mb-1.5"
-                    >
-                      {dict.opponentUsername}
-                    </label>
-                    <input
-                      id="opponent-username"
-                      type="text"
-                      value={targetUsername}
-                      onChange={(e) => setTargetUsername(e.target.value)}
-                      placeholder={dict.usernamePlaceholder}
-                      maxLength={20}
-                      className="w-full bg-[#302E2B] border border-[#45433E] rounded px-3 py-2.5 text-sm text-white placeholder:text-[#7E7D7A] focus:outline-none focus:border-[#81B64C]"
-                    />
-                  </div>
+                <div className="space-y-4">
+                  {activeInviteUsername && (
+                    <div className="flex items-center justify-between gap-2 bg-[#21201D] border border-[#81B64C]/60 rounded px-3 py-2.5 text-xs">
+                      <div className="min-w-0">
+                        <span className="text-[#9E9D9A] block text-[11px]">
+                          {dict.inviteChallengeTitle}
+                        </span>
+                        <span className="font-bold text-white truncate block">
+                          {activeInviteUsername}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onSendChallenge(activeInviteUsername, timeControl, colorPref)}
+                          className="px-3 py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white font-bold transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {dict.challengeBtn}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDismissedInvite(true)}
+                          aria-label={dict.cancel}
+                          className="p-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[#9E9D9A] hover:text-white transition-colors shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Time control selector */}
                   <div>
@@ -365,13 +454,43 @@ export function LobbyView({
                   )}
 
                   <button
-                    type="submit"
-                    disabled={!targetUsername.trim()}
-                    className="w-full py-3 rounded bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-45 disabled:pointer-events-none text-white text-base font-extrabold border-b-4 border-[#5D8A32] transition-colors"
+                    type="button"
+                    disabled={isSearchingPlayers}
+                    onClick={handleSearchPlayers}
+                    className="w-full py-3 px-4 rounded bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-70 text-white text-base font-extrabold border-b-4 border-[#5D8A32] transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
                   >
-                    {dict.playBtn}
+                    {isSearchingPlayers ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    ) : (
+                      <Search className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>
+                      {isSearchingPlayers ? dict.searchingPlayers : dict.searchPlayersBtn}
+                    </span>
                   </button>
-                </form>
+
+                  {showNoActivePlayersPrompt && (
+                    <div className="bg-[#21201D] border border-[#45433E] rounded-md p-4 space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <Bot className="w-5 h-5 text-[#81B64C] shrink-0 mt-0.5" />
+                        <p className="text-xs sm:text-sm text-[#E5E4E2] leading-snug">
+                          {dict.noActivePlayersBotPrompt}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNoActivePlayersNotice(false);
+                          onTabChange('bots');
+                        }}
+                        className="w-full py-2.5 px-4 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-sm font-bold border-b-2 border-[#5D8A32] transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                      >
+                        <Bot className="w-4 h-4 shrink-0" />
+                        <span>{dict.playWithBotsBtn}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 {outgoingChallenges.length > 0 && (
                   <div className="space-y-1.5 pt-2 border-t border-[#3C3A36]">
@@ -394,7 +513,7 @@ export function LobbyView({
                           <button
                             type="button"
                             onClick={() => onCancelChallenge(ch.id)}
-                            className="text-[#9E9D9A] hover:text-red-300 font-semibold shrink-0"
+                            className="text-[#9E9D9A] hover:text-red-300 font-semibold shrink-0 whitespace-nowrap"
                           >
                             {dict.cancel}
                           </button>
@@ -407,14 +526,14 @@ export function LobbyView({
                 <div className="flex items-center justify-between pt-2 border-t border-[#3C3A36] text-xs">
                   <span className="text-[#9E9D9A] inline-flex items-center gap-1.5">
                     <Users className="w-3.5 h-3.5" />
-                    <span>
+                    <span className="font-mono-tabular">
                       {dict.onlinePlayers} ({onlinePlayers.length})
                     </span>
                   </span>
                   <button
                     type="button"
                     onClick={handleCopyInviteLink}
-                    className="text-[#81B64C] hover:underline font-semibold inline-flex items-center gap-1"
+                    className="text-[#81B64C] hover:underline font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
                     {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedLink ? dict.copiedLink : dict.inviteLink}</span>
@@ -434,28 +553,18 @@ export function LobbyView({
                           key={p.username}
                           className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                         >
-                          <div className="min-w-0">
-                            <span className="font-bold text-white truncate flex items-center gap-1.5">
-                              {flag && (
-                                <span className="text-sm leading-none shrink-0" aria-hidden="true">
-                                  {flag}
-                                </span>
-                              )}
-                              <span className="truncate">{p.username}</span>
-                            </span>
-                            <span className="text-[#9E9D9A] font-mono-tabular">
-                              {p.elo} ELO ·{' '}
-                              {p.status === 'online' ? dict.available : dict.inGame}
-                            </span>
+                          <div className="min-w-0 flex items-center gap-1.5">
+                            {flag && (
+                              <span className="text-sm leading-none shrink-0" aria-hidden="true">
+                                {flag}
+                              </span>
+                            )}
+                            <span className="font-bold text-white truncate">{p.username}</span>
                           </div>
-                          <button
-                            type="button"
-                            disabled={p.status !== 'online'}
-                            onClick={() => onSendChallenge(p.username, timeControl, colorPref)}
-                            className="px-3 py-1.5 rounded bg-[#3C3A36] hover:bg-[#81B64C] disabled:opacity-40 text-white font-bold transition-colors shrink-0"
-                          >
-                            {dict.challengeBtn}
-                          </button>
+                          <span className="text-[#9E9D9A] font-mono-tabular shrink-0">
+                            {p.elo} ELO ·{' '}
+                            {p.status === 'online' ? dict.available : dict.inGame}
+                          </span>
                         </div>
                       );
                     })
