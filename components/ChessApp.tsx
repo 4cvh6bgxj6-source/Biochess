@@ -27,6 +27,7 @@ import type {
   TimeControlId,
 } from '@/lib/types';
 import { BIOCHESS_LOGO } from '@/lib/brand';
+import { PWAInstallButton } from './PWAInstallButton';
 import { getUiDict } from '@/lib/i18n';
 import { countryCodeToFlag, type WorldLocaleOption } from '@/lib/world-languages';
 import { soundFX } from '@/lib/sound';
@@ -1561,6 +1562,7 @@ export function ChessApp() {
 
           {/* Zone 3: Style selector + Language selector + 1 primary user action */}
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            <PWAInstallButton dict={dict} />
             <BoardStylePicker label={dict.navStyle} lang={activeLang} />
             <LanguagePicker
               lang={activeLang}

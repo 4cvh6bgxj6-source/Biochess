@@ -271,6 +271,11 @@ export interface UiDictionary {
   errMoveServer: string;
   errMoveSync: string;
   errRematchFailed: string;
+  installAppBtn: string;
+  installIosTitle: string;
+  installIosStep1: string;
+  installIosStep2: string;
+  installIosClose: string;
 }
 
 const IT: UiDictionary = {
@@ -526,6 +531,11 @@ const IT: UiDictionary = {
   errMoveServer: 'Errore del server durante il salvataggio della mossa.',
   errMoveSync: 'Errore di sincronizzazione: stato della scacchiera aggiornato.',
   errRematchFailed: 'Impossibile avviare la rivincita al momento{reason}. Riprova.',
+  installAppBtn: 'Installa App',
+  installIosTitle: 'Aggiungi BioChess alla Home',
+  installIosStep1: '1. Tocca il pulsante Condividi nella barra di Safari.',
+  installIosStep2: '2. Scorri e seleziona Aggiungi alla schermata Home.',
+  installIosClose: 'Chiudi',
 };
 
 const EN: UiDictionary = {
@@ -781,6 +791,11 @@ const EN: UiDictionary = {
   errMoveServer: 'Server error while saving the move.',
   errMoveSync: 'Synchronization error: board state was already updated.',
   errRematchFailed: 'Unable to start rematch right now{reason}. Please try again.',
+  installAppBtn: 'Install App',
+  installIosTitle: 'Install BioChess on iPhone / iPad',
+  installIosStep1: '1. Tap the Share button in Safari toolbar.',
+  installIosStep2: '2. Scroll down and tap Add to Home Screen.',
+  installIosClose: 'Close',
 };
 
 const ES: UiDictionary = {
