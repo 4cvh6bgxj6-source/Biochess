@@ -66,6 +66,21 @@ service cloud.firestore {
       return b in ['knight', 'bishop', 'king', 'master', 'alien', 'gothamchess', 'mittens', 'dummy'];
     }
 
+    function isValidBoardTheme(bt) {
+      return bt in [
+        'green', 'brown', 'walnut', 'blue', 'icy_sea', 'slate',
+        'marble', 'purple', 'red', 'bubblegum', 'emerald', 'sand',
+        'obsidian', 'ocean', 'forest', 'cherry', 'midnight', 'sky'
+      ];
+    }
+
+    function isValidPieceSet(ps) {
+      return ps in [
+        'neo', 'classic', 'alpha', 'wood', 'icy',
+        'metal', 'glass', 'marble', 'royal', 'sandstone'
+      ];
+    }
+
     // -------------------------------------------------------------------------
     // Validation Blueprints (Pillar 2: Strict Keys, Types, Boundaries, Identity)
     // -------------------------------------------------------------------------
@@ -76,7 +91,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'username', 'key', 'elo', 'wins', 'losses', 'draws',
-          'online', 'activeGameId', 'createdAt', 'updatedAt', 'lang', 'country'
+          'online', 'activeGameId', 'createdAt', 'updatedAt', 'lang', 'country',
+          'boardTheme', 'pieceSet'
         ]) &&
         isValidId(data.uid) &&
         isValidUsername(data.username) &&
@@ -91,6 +107,8 @@ service cloud.firestore {
         (data.activeGameId == '' || isValidEntityId(data.activeGameId)) &&
         (!('lang' in data) || (data.lang is string && data.lang.size() >= 2 && data.lang.size() <= 16)) &&
         (!('country' in data) || isValidCountryCode(data.country)) &&
+        (!('boardTheme' in data) || isValidBoardTheme(data.boardTheme)) &&
+        (!('pieceSet' in data) || isValidPieceSet(data.pieceSet)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -371,6 +389,8 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['online', 'activeGameId', 'updatedAt']) ||
           // Action: Update language and country flag
           incoming().diff(existing()).affectedKeys().hasOnly(['lang', 'country', 'updatedAt']) ||
+          // Action: Update synced board theme and/or piece set preferences across devices
+          incoming().diff(existing()).affectedKeys().hasOnly(['boardTheme', 'pieceSet', 'updatedAt']) ||
           // Action: Migrate legacy account (< 100 ELO) up to minimum 100 ELO floor
           (
             existing().elo < 100 &&

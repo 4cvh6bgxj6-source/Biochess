@@ -21,7 +21,6 @@ import {
 } from 'firebase/firestore';
 import {
   BOT_DEFINITIONS,
-  isTrainingBot,
   TIME_CONTROLS,
   type BotId,
   type Challenge,
@@ -47,6 +46,12 @@ import {
 import { getLocalizedBotDrawReply } from './bot-dialogue';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { getUiDict, normalizeUiLang, type SupportedUiLang } from './i18n';
+import {
+  CHESS_BOARD_THEMES,
+  CHESS_PIECE_SETS,
+  type BoardThemeId,
+  type PieceSetId,
+} from './board-themes';
 
 export type MoveSubmissionErrorCode =
   | 'illegal_move'
@@ -527,6 +532,21 @@ function sanitizeLangCode(raw: unknown): string {
   return cleaned.length >= 2 ? cleaned : 'it';
 }
 
+const VALID_BOARD_THEME_IDS = new Set<BoardThemeId>(CHESS_BOARD_THEMES.map((t) => t.id));
+const VALID_PIECE_SET_IDS = new Set<PieceSetId>(CHESS_PIECE_SETS.map((p) => p.id));
+
+function sanitizeBoardThemeId(raw: unknown): BoardThemeId | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim() as BoardThemeId;
+  return VALID_BOARD_THEME_IDS.has(trimmed) ? trimmed : undefined;
+}
+
+function sanitizePieceSetId(raw: unknown): PieceSetId | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim() as PieceSetId;
+  return VALID_PIECE_SET_IDS.has(trimmed) ? trimmed : undefined;
+}
+
 export function makeEntityId(prefix: string): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -641,6 +661,8 @@ function mapUserDocToSummary(data: Record<string, unknown>): PlayerSummary {
     lastSeenAtMs: tsToMsStrict(data.updatedAt),
     lang: typeof data.lang === 'string' ? sanitizeLangCode(data.lang) : undefined,
     country: sanitizeCountryCode(data.country),
+    boardTheme: sanitizeBoardThemeId(data.boardTheme),
+    pieceSet: sanitizePieceSetId(data.pieceSet),
   };
 }
 
@@ -915,6 +937,30 @@ export async function updateUserLocale(
       country,
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateUserBoardPreferences(
+  uid: string,
+  prefs: { boardTheme?: BoardThemeId; pieceSet?: PieceSetId }
+): Promise<void> {
+  const path = `users/${uid}`;
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  const cleanBoard = sanitizeBoardThemeId(prefs.boardTheme);
+  const cleanPieces = sanitizePieceSetId(prefs.pieceSet);
+  if (cleanBoard) {
+    payload.boardTheme = cleanBoard;
+  }
+  if (cleanPieces) {
+    payload.pieceSet = cleanPieces;
+  }
+  if (!cleanBoard && !cleanPieces) return;
+  try {
+    await updateDoc(doc(db, 'users', uid), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -2869,11 +2915,15 @@ export async function settleMyEloForGame(uid: string, gameDoc: GameDocSnapshot):
         return true;
       }
 
-      // Training games against Coaches or Dummy do NOT affect ranked ELO or W/L/D stats
-      if (latestGame.isBotGame && isTrainingBot(latestGame.botId)) {
+      // Games against ANY bot do NOT affect ranked ELO or W/L/D stats
+      if (latestGame.isBotGame) {
+        const u = userSnap.data();
+        const curActiveGameId = typeof u.activeGameId === 'string' ? u.activeGameId : '';
+        const preservedActiveGameId =
+          curActiveGameId && curActiveGameId !== latestGame.id ? curActiveGameId : '';
         tx.update(userRef, {
           online: true,
-          activeGameId: '',
+          activeGameId: preservedActiveGameId,
           updatedAt: serverTimestamp(),
         });
         tx.update(gameRef, {

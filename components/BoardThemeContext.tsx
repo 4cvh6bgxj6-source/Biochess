@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getBoardTheme,
   getPieceSet,
@@ -39,11 +39,42 @@ const BoardThemeContext = createContext<BoardThemeContextValue>({
   setSoundProfileId: () => {},
 });
 
-export function BoardThemeProvider({ children }: { children: React.ReactNode }) {
+interface BoardThemeProviderProps {
+  children: React.ReactNode;
+  syncedUid?: string | null;
+  syncedBoardTheme?: BoardThemeId;
+  syncedPieceSet?: PieceSetId;
+  onSyncPreferences?: (prefs: { boardTheme?: BoardThemeId; pieceSet?: PieceSetId }) => void;
+}
+
+export function BoardThemeProvider({
+  children,
+  syncedUid = null,
+  syncedBoardTheme,
+  syncedPieceSet,
+  onSyncPreferences,
+}: BoardThemeProviderProps) {
   const [boardThemeId, setBoardThemeState] = useState<BoardThemeId>('green');
   const [pieceSetId, setPieceSetState] = useState<PieceSetId>('neo');
   const [soundProfileId, setSoundProfileState] = useState<SoundProfileId>('neo');
+  const backfilledUidRef = useRef<string | null>(null);
+  const onSyncRef = useRef(onSyncPreferences);
 
+  useEffect(() => {
+    onSyncRef.current = onSyncPreferences;
+  }, [onSyncPreferences]);
+
+  const applySoundProfile = useCallback((nextSound: SoundProfileId) => {
+    setSoundProfileState(nextSound);
+    soundFX.setProfile(nextSound);
+    try {
+      window.localStorage.setItem(SOUND_PROFILE_KEY, nextSound);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Load local preferences on mount (piece set drives sound profile; board theme is purely visual)
   useEffect(() => {
     const timer = setTimeout(() => {
       try {
@@ -59,13 +90,7 @@ export function BoardThemeProvider({ children }: { children: React.ReactNode }) 
           setPieceSetState(resolvedPieces.id);
         }
 
-        const savedSound = window.localStorage.getItem(SOUND_PROFILE_KEY);
-        const resolvedSound = savedSound
-          ? getSoundProfile(savedSound)
-          : resolvedPieces.id !== 'neo'
-            ? resolvedPieces.soundProfile
-            : resolvedBoard.soundProfile;
-
+        const resolvedSound = resolvedPieces.soundProfile;
         setSoundProfileState(resolvedSound);
         soundFX.setProfile(resolvedSound);
       } catch {
@@ -75,29 +100,75 @@ export function BoardThemeProvider({ children }: { children: React.ReactNode }) 
     return () => clearTimeout(timer);
   }, []);
 
-  const applySoundProfile = useCallback((nextSound: SoundProfileId) => {
-    setSoundProfileState(nextSound);
-    soundFX.setProfile(nextSound);
+  // Real-time cross-device sync from Firestore user profile -> local state
+  useEffect(() => {
+    if (!syncedUid) {
+      backfilledUidRef.current = null;
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (syncedBoardTheme) {
+        const def = getBoardTheme(syncedBoardTheme);
+        setBoardThemeState(def.id);
+        try {
+          window.localStorage.setItem(BOARD_THEME_KEY, def.id);
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      if (syncedPieceSet) {
+        const def = getPieceSet(syncedPieceSet);
+        setPieceSetState(def.id);
+        applySoundProfile(def.soundProfile);
+        try {
+          window.localStorage.setItem(PIECE_SET_KEY, def.id);
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      // If this account has not saved board/piece preferences in Firestore yet,
+      // backfill any existing non-default local choice once so other devices receive it.
+      if (
+        backfilledUidRef.current !== syncedUid &&
+        (!syncedBoardTheme || !syncedPieceSet)
+      ) {
+        backfilledUidRef.current = syncedUid;
+        try {
+          const savedBoard = !syncedBoardTheme ? window.localStorage.getItem(BOARD_THEME_KEY) : null;
+          const savedPieces = !syncedPieceSet ? window.localStorage.getItem(PIECE_SET_KEY) : null;
+          const payload: { boardTheme?: BoardThemeId; pieceSet?: PieceSetId } = {};
+          if (savedBoard) {
+            payload.boardTheme = getBoardTheme(savedBoard).id;
+          }
+          if (savedPieces) {
+            payload.pieceSet = getPieceSet(savedPieces).id;
+          }
+          if (payload.boardTheme || payload.pieceSet) {
+            onSyncRef.current?.(payload);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+    }, 0);
+
+    return () => clearTimeout(timer);
+  }, [syncedUid, syncedBoardTheme, syncedPieceSet, applySoundProfile]);
+
+  const setBoardThemeId = useCallback((id: BoardThemeId) => {
+    const def = getBoardTheme(id);
+    setBoardThemeState(def.id);
     try {
-      window.localStorage.setItem(SOUND_PROFILE_KEY, nextSound);
+      window.localStorage.setItem(BOARD_THEME_KEY, def.id);
     } catch {
       // ignore storage errors
     }
+    // Board theme changes ONLY visual colors (never sound). Sync to Firestore account:
+    onSyncRef.current?.({ boardTheme: def.id });
   }, []);
-
-  const setBoardThemeId = useCallback(
-    (id: BoardThemeId) => {
-      const def = getBoardTheme(id);
-      setBoardThemeState(def.id);
-      try {
-        window.localStorage.setItem(BOARD_THEME_KEY, def.id);
-      } catch {
-        // ignore storage errors
-      }
-      applySoundProfile(def.soundProfile);
-    },
-    [applySoundProfile]
-  );
 
   const setPieceSetId = useCallback(
     (id: PieceSetId) => {
@@ -109,6 +180,14 @@ export function BoardThemeProvider({ children }: { children: React.ReactNode }) 
         // ignore storage errors
       }
       applySoundProfile(def.soundProfile);
+      onSyncRef.current?.({ pieceSet: def.id });
+    },
+    [applySoundProfile]
+  );
+
+  const setSoundProfileId = useCallback(
+    (id: SoundProfileId) => {
+      applySoundProfile(getSoundProfile(id));
     },
     [applySoundProfile]
   );
@@ -122,9 +201,9 @@ export function BoardThemeProvider({ children }: { children: React.ReactNode }) 
       pieceSet: getPieceSet(pieceSetId),
       setBoardThemeId,
       setPieceSetId,
-      setSoundProfileId: applySoundProfile,
+      setSoundProfileId,
     }),
-    [boardThemeId, pieceSetId, soundProfileId, setBoardThemeId, setPieceSetId, applySoundProfile]
+    [boardThemeId, pieceSetId, soundProfileId, setBoardThemeId, setPieceSetId, setSoundProfileId]
   );
 
   return <BoardThemeContext.Provider value={value}>{children}</BoardThemeContext.Provider>;

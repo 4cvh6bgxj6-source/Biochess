@@ -60,6 +60,44 @@
           "minLength": 2,
           "maxLength": 2,
           "pattern": "^[A-Z]{2}$"
+        },
+        "boardTheme": {
+          "type": "string",
+          "enum": [
+            "green",
+            "brown",
+            "walnut",
+            "blue",
+            "icy_sea",
+            "slate",
+            "marble",
+            "purple",
+            "red",
+            "bubblegum",
+            "emerald",
+            "sand",
+            "obsidian",
+            "ocean",
+            "forest",
+            "cherry",
+            "midnight",
+            "sky"
+          ]
+        },
+        "pieceSet": {
+          "type": "string",
+          "enum": [
+            "neo",
+            "classic",
+            "alpha",
+            "wood",
+            "icy",
+            "metal",
+            "glass",
+            "marble",
+            "royal",
+            "sandstone"
+          ]
         }
       },
       "required": [

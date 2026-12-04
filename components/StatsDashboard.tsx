@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { PlayerSummary, SavedGameReview } from '@/lib/types';
 import { getUiDict, type UiDictionary } from '@/lib/i18n';
+import { ChessTitleBadge } from './ChessTitleBadge';
 import { translateOpeningName } from '@/lib/game-analyzer';
 
 export interface StatsDashboardProps {
@@ -227,6 +228,7 @@ export function StatsDashboard({
             <h1 className="text-xl font-extrabold text-white flex items-center gap-2">
               <TrendingUp className="w-5 h-5 text-[#81B64C]" />
               <span>{d.statsTitlePrefix} {profile.username}</span>
+              <ChessTitleBadge elo={profile.elo} />
             </h1>
             <p className="text-xs text-[#9E9D9A]">
               {d.statsCurrentElo}: {profile.elo} · {d.statsRated}: {profile.wins}{d.winShort} / {profile.losses}{d.lossShort} /{' '}

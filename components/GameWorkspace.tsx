@@ -21,12 +21,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import {
-  isTrainingBot,
-  type GameMove,
-  type GameState,
-  type MoveQuality,
-  type PieceColor,
+import type {
+  GameMove,
+  GameState,
+  MoveQuality,
+  PieceColor,
 } from '@/lib/types';
 import { computePostGameReview } from '@/lib/chess-bot';
 import { soundFX } from '@/lib/sound';
@@ -353,7 +352,7 @@ export function GameWorkspace({
 
   const eloDeltaBadge = useMemo(() => {
     if (game.status === 'active') return null;
-    if (game.isBotGame && isTrainingBot(game.botId)) return null;
+    if (game.isBotGame) return null;
     if (game.winner === 'draw' || game.winner === null) {
       return { text: '0 ELO', className: 'text-[#9E9D9A]' };
     }
@@ -368,7 +367,7 @@ export function GameWorkspace({
       text: isTimeout ? '-5 ELO' : '-76 ELO',
       className: 'text-[#F16562]',
     };
-  }, [game.status, game.isBotGame, game.botId, game.winner, myColor]);
+  }, [game.status, game.isBotGame, game.winner, myColor]);
 
   function handleStartReview() {
     if (game.moves.length === 0) return;

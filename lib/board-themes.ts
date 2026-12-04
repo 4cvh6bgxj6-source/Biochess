@@ -10,9 +10,25 @@ export type BoardThemeId =
   | 'red'
   | 'bubblegum'
   | 'emerald'
-  | 'sand';
+  | 'sand'
+  | 'obsidian'
+  | 'ocean'
+  | 'forest'
+  | 'cherry'
+  | 'midnight'
+  | 'sky';
 
-export type PieceSetId = 'neo' | 'classic' | 'wood' | 'icy' | 'alpha' | 'metal';
+export type PieceSetId =
+  | 'neo'
+  | 'classic'
+  | 'alpha'
+  | 'wood'
+  | 'icy'
+  | 'metal'
+  | 'glass'
+  | 'marble'
+  | 'royal'
+  | 'sandstone';
 
 export type SoundProfileId =
   | 'neo'
@@ -44,7 +60,6 @@ export interface BoardThemeDef {
   dark: string;
   highlightLight: string;
   highlightDark: string;
-  soundProfile: SoundProfileId;
   /** Optional subtle surface texture applied via CSS background-image */
   lightTexture?: string;
   darkTexture?: string;
@@ -74,7 +89,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#769656',
     highlightLight: '#F5F682',
     highlightDark: '#BACA44',
-    soundProfile: 'neo',
   },
   {
     id: 'brown',
@@ -83,7 +97,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#B58863',
     highlightLight: '#F7EC74',
     highlightDark: '#DAC34B',
-    soundProfile: 'wood',
   },
   {
     id: 'walnut',
@@ -92,7 +105,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#8B5E3C',
     highlightLight: '#EAD16F',
     highlightDark: '#BA943E',
-    soundProfile: 'wood',
     lightTexture:
       'repeating-linear-gradient(12deg, rgba(110,66,30,0.04) 0px, rgba(110,66,30,0.04) 2px, transparent 2px, transparent 9px)',
     darkTexture:
@@ -105,7 +117,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#4B7399',
     highlightLight: '#F5F682',
     highlightDark: '#8DA968',
-    soundProfile: 'neo',
   },
   {
     id: 'icy_sea',
@@ -114,7 +125,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#7094B5',
     highlightLight: '#CBE6FF',
     highlightDark: '#599AD1',
-    soundProfile: 'icy',
   },
   {
     id: 'slate',
@@ -123,7 +133,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#64676A',
     highlightLight: '#DCE384',
     highlightDark: '#959F52',
-    soundProfile: 'metal',
   },
   {
     id: 'marble',
@@ -132,7 +141,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#8C9298',
     highlightLight: '#F4F580',
     highlightDark: '#B7BC58',
-    soundProfile: 'marble',
     lightTexture:
       'linear-gradient(135deg, rgba(255,255,255,0.45) 0%, rgba(200,206,212,0.22) 50%, rgba(255,255,255,0.35) 100%)',
     darkTexture:
@@ -145,7 +153,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#8877B7',
     highlightLight: '#F6F18D',
     highlightDark: '#B799CF',
-    soundProfile: 'glass',
   },
   {
     id: 'red',
@@ -154,7 +161,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#AD534B',
     highlightLight: '#F6E37E',
     highlightDark: '#CA8C47',
-    soundProfile: 'classic',
   },
   {
     id: 'bubblegum',
@@ -163,7 +169,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#D179A0',
     highlightLight: '#F7EE89',
     highlightDark: '#E3A96A',
-    soundProfile: 'glass',
   },
   {
     id: 'emerald',
@@ -172,7 +177,6 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#4E7E63',
     highlightLight: '#DCE876',
     highlightDark: '#82AE54',
-    soundProfile: 'alpha',
   },
   {
     id: 'sand',
@@ -181,11 +185,62 @@ export const CHESS_BOARD_THEMES: BoardThemeDef[] = [
     dark: '#B3946B',
     highlightLight: '#F1DF79',
     highlightDark: '#C8AC4E',
-    soundProfile: 'sand',
     lightTexture:
       'radial-gradient(rgba(120,90,45,0.05) 1px, transparent 1px)',
     darkTexture:
       'radial-gradient(rgba(45,30,10,0.07) 1px, transparent 1px)',
+  },
+  {
+    id: 'obsidian',
+    name: 'Obsidian',
+    light: '#8E959E',
+    dark: '#3B4047',
+    highlightLight: '#DFC76B',
+    highlightDark: '#A88E3C',
+  },
+  {
+    id: 'ocean',
+    name: 'Ocean',
+    light: '#D9EFF4',
+    dark: '#3C84A6',
+    highlightLight: '#DDF28D',
+    highlightDark: '#6DB38D',
+  },
+  {
+    id: 'forest',
+    name: 'Forest',
+    light: '#DCE7D3',
+    dark: '#3E6B48',
+    highlightLight: '#EBF07E',
+    highlightDark: '#7FA854',
+  },
+  {
+    id: 'cherry',
+    name: 'Cherry',
+    light: '#F2DBCE',
+    dark: '#96473D',
+    highlightLight: '#F4DF79',
+    highlightDark: '#C38A47',
+    lightTexture:
+      'repeating-linear-gradient(8deg, rgba(120,40,30,0.03) 0px, rgba(120,40,30,0.03) 2px, transparent 2px, transparent 10px)',
+    darkTexture:
+      'repeating-linear-gradient(8deg, rgba(38,10,8,0.08) 0px, rgba(38,10,8,0.08) 2px, transparent 2px, transparent 10px)',
+  },
+  {
+    id: 'midnight',
+    name: 'Midnight',
+    light: '#CFD6E6',
+    dark: '#3F4C7A',
+    highlightLight: '#DCE688',
+    highlightDark: '#7A8CB4',
+  },
+  {
+    id: 'sky',
+    name: 'Sky',
+    light: '#EEF6FC',
+    dark: '#6DA2D4',
+    highlightLight: '#F2EE88',
+    highlightDark: '#7FB79A',
   },
 ];
 
@@ -278,6 +333,66 @@ export const CHESS_PIECE_SETS: PieceSetDef[] = [
     blackStroke: '#161A1F',
     blackDetail: '#DCE3EA',
     strokeWidth: 1.5,
+    detailedInnerLines: true,
+  },
+  {
+    id: 'glass',
+    name: 'Glass',
+    soundProfile: 'glass',
+    whiteFill: '#F4FBFF',
+    whiteFillAlt: '#D0EAFA',
+    whiteStroke: '#1D4E6E',
+    whiteDetail: '#3B7EA1',
+    blackFill: '#1E3446',
+    blackFillAlt: '#0F1C26',
+    blackStroke: '#091118',
+    blackDetail: '#9FD6F5',
+    strokeWidth: 1.45,
+    detailedInnerLines: true,
+  },
+  {
+    id: 'marble',
+    name: 'Marble',
+    soundProfile: 'marble',
+    whiteFill: '#F6F5F0',
+    whiteFillAlt: '#D5D2CA',
+    whiteStroke: '#2C2F33',
+    whiteDetail: '#5A5F66',
+    blackFill: '#3D4249',
+    blackFillAlt: '#202428',
+    blackStroke: '#0F1114',
+    blackDetail: '#CFD4DA',
+    strokeWidth: 1.55,
+    detailedInnerLines: true,
+  },
+  {
+    id: 'royal',
+    name: 'Royal',
+    soundProfile: 'classic',
+    whiteFill: '#FFF9E8',
+    whiteFillAlt: '#EAD9AE',
+    whiteStroke: '#5E420C',
+    whiteDetail: '#9E731A',
+    blackFill: '#222026',
+    blackFillAlt: '#111014',
+    blackStroke: '#B88E28',
+    blackDetail: '#E9C86B',
+    strokeWidth: 1.6,
+    detailedInnerLines: true,
+  },
+  {
+    id: 'sandstone',
+    name: 'Sandstone',
+    soundProfile: 'sand',
+    whiteFill: '#FBF1DB',
+    whiteFillAlt: '#E6CFA3',
+    whiteStroke: '#593A1A',
+    whiteDetail: '#7D5428',
+    blackFill: '#8C5230',
+    blackFillAlt: '#5B3119',
+    blackStroke: '#2E1609',
+    blackDetail: '#F0CFA0',
+    strokeWidth: 1.75,
     detailedInnerLines: true,
   },
 ];

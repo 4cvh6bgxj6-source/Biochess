@@ -5,6 +5,7 @@ import { Check, Swords, X } from 'lucide-react';
 import type { Challenge } from '@/lib/types';
 import { countryCodeToFlag } from '@/lib/world-languages';
 import { getLocalizedTimeControl, getUiDict, type UiDictionary } from '@/lib/i18n';
+import { ChessTitleBadge } from './ChessTitleBadge';
 
 interface IncomingChallengeToastProps {
   challenge: Challenge;
@@ -41,6 +42,7 @@ export function IncomingChallengeToast({
                 {flag}
               </span>
             )}
+            <ChessTitleBadge elo={challenge.fromElo} size="xs" />
             <span className="truncate">
               {challenge.from} {d.challengesYou}
             </span>

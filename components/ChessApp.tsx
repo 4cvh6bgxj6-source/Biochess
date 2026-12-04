@@ -32,6 +32,7 @@ import { getUiDict } from '@/lib/i18n';
 import { countryCodeToFlag, type WorldLocaleOption } from '@/lib/world-languages';
 import { soundFX } from '@/lib/sound';
 import { auth, googleProvider } from '@/lib/firebase';
+import type { BoardThemeId, PieceSetId } from '@/lib/board-themes';
 import {
   assembleGameState,
   buildChessWithHistory,
@@ -59,6 +60,7 @@ import {
   subscribeOnlinePlayers,
   subscribeRecentMatches,
   submitMoveToFirestore,
+  updateUserBoardPreferences,
   updateUserLocale,
   type GameDocSnapshot,
 } from '@/lib/firestore-chess';
@@ -71,6 +73,7 @@ import { IncomingChallengeToast } from './IncomingChallengeToast';
 import { LanguagePicker } from './LanguagePicker';
 import { BoardThemeProvider } from './BoardThemeContext';
 import { BoardStylePicker } from './BoardStylePicker';
+import { ChessTitleBadge } from './ChessTitleBadge';
 
 interface QueuedMoveEntry {
   id: string;
@@ -1115,6 +1118,25 @@ export function ChessApp() {
     }
   }
 
+  const handleBoardPreferencesSync = useCallback(
+    (prefs: { boardTheme?: BoardThemeId; pieceSet?: PieceSetId }) => {
+      const uid = authUserRef.current?.uid;
+      if (!uid) return;
+      setProfile((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          ...(prefs.boardTheme ? { boardTheme: prefs.boardTheme } : {}),
+          ...(prefs.pieceSet ? { pieceSet: prefs.pieceSet } : {}),
+        };
+      });
+      void updateUserBoardPreferences(uid, prefs).catch((err: Error) => {
+        console.warn('[BioChess][StyleSync] Failed to save board preferences:', err);
+      });
+    },
+    []
+  );
+
   async function handleCreateProfile(username: string) {
     if (!authUser) return;
     setAuthError(null);
@@ -1475,7 +1497,12 @@ export function ChessApp() {
   }
 
   return (
-    <BoardThemeProvider>
+    <BoardThemeProvider
+      syncedUid={authUser && profile ? authUser.uid : null}
+      syncedBoardTheme={profile?.boardTheme}
+      syncedPieceSet={profile?.pieceSet}
+      onSyncPreferences={handleBoardPreferencesSync}
+    >
     <div className="min-h-screen flex flex-col bg-[#302E2B] text-[#F3F3F2]">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
       <header className="sticky top-0 z-40 border-b border-[#3C3A36] bg-[#262421] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
@@ -1593,6 +1620,7 @@ export function ChessApp() {
                       {countryCodeToFlag(profile.country)}
                     </span>
                   )}
+                  <ChessTitleBadge elo={profile.elo} size="xs" />
                   <span className="max-w-[110px] truncate">{profile.username}</span>
                   <LogOut className="w-3.5 h-3.5 text-[#9E9D9A] shrink-0" />
                 </button>
@@ -1622,6 +1650,7 @@ export function ChessApp() {
                       {countryCodeToFlag(profile.country)}
                     </span>
                   )}
+                  <ChessTitleBadge elo={profile.elo} size="xs" />
                   <span className="max-w-[110px] truncate">{profile.username}</span>
                   <span className="text-[#81B64C] font-mono-tabular">{profile.elo}</span>
                 </span>
@@ -1973,6 +2002,7 @@ export function ChessApp() {
                   {countryCodeToFlag(profile.country)}
                 </span>
               )}
+              <ChessTitleBadge elo={profile.elo} size="xs" />
               <span className="max-w-[78px] truncate">{profile.username}</span>
               <LogOut className="w-3.5 h-3.5 text-[#F16562] shrink-0" />
             </button>

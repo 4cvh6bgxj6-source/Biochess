@@ -32,6 +32,7 @@ import {
 } from '@/lib/i18n';
 import { ChessBoard } from './ChessBoard';
 import { ChessPiece } from './ChessPiece';
+import { ChessTitleBadge } from './ChessTitleBadge';
 import { MoveQualityBadge } from './MoveQualityBadge';
 
 export type LobbyTab = 'challenge' | 'bots' | 'leaderboard';
@@ -229,6 +230,7 @@ export function LobbyView({
                       {flag}
                     </span>
                   )}
+                  <ChessTitleBadge elo={ch.fromElo} size="xs" />
                   <span className="font-bold text-white">{ch.from}</span>
                   <span className="text-[#BABABA]">
                     ({ch.fromElo}) · {getLocalizedTimeControl(ch.timeControl, lang).label}
@@ -282,6 +284,14 @@ export function LobbyView({
                       {previewOpponentFlag}
                     </span>
                   )}
+                  <ChessTitleBadge
+                    elo={
+                      activeTab === 'bots'
+                        ? selectedBotDef.elo
+                        : matchedInviteProfile?.elo
+                    }
+                    size="xs"
+                  />
                   <span className="text-sm font-bold text-[#E5E4E2] truncate">
                     {previewOpponentLabel}
                   </span>
@@ -312,6 +322,7 @@ export function LobbyView({
                       {myFlag}
                     </span>
                   )}
+                  <ChessTitleBadge elo={myProfile.elo} size="xs" />
                   <span className="truncate">{myProfile.username}</span>
                   <span className="text-[#9E9D9A] font-mono-tabular font-normal shrink-0">
                     ({myProfile.elo})
@@ -559,6 +570,7 @@ export function LobbyView({
                                 {flag}
                               </span>
                             )}
+                            <ChessTitleBadge elo={p.elo} size="xs" />
                             <span className="font-bold text-white truncate">{p.username}</span>
                           </div>
                           <span className="text-[#9E9D9A] font-mono-tabular shrink-0">
@@ -605,6 +617,7 @@ export function LobbyView({
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-sm font-bold text-white inline-flex items-center gap-1.5 truncate">
                                 <span aria-hidden="true">{bot.badgeEmoji}</span>
+                                <ChessTitleBadge elo={bot.elo} size="xs" />
                                 <span className="truncate">{bot.name}</span>
                               </span>
                               <span className="text-xs font-mono-tabular font-bold text-[#81B64C] shrink-0">
@@ -651,6 +664,7 @@ export function LobbyView({
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-sm font-bold text-white inline-flex items-center gap-1.5 truncate">
                                 <span aria-hidden="true">{bot.badgeEmoji}</span>
+                                <ChessTitleBadge elo={bot.elo} size="xs" />
                                 <span className="truncate">{bot.name}</span>
                               </span>
                               <span className="text-xs font-mono-tabular font-bold text-[#81B64C] shrink-0">
@@ -748,6 +762,7 @@ export function LobbyView({
                                   {flag}
                                 </span>
                               )}
+                              <ChessTitleBadge elo={p.elo} size="xs" />
                               <span className="font-bold text-white truncate">{p.username}</span>
                             </div>
                             <span className="font-mono-tabular text-[#81B64C] font-bold">

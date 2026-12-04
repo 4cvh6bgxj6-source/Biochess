@@ -74,6 +74,8 @@ export interface PlayerSummary {
   lastSeenAtMs?: number;
   lang?: string;
   country?: string;
+  boardTheme?: import('./board-themes').BoardThemeId;
+  pieceSet?: import('./board-themes').PieceSetId;
 }
 
 export interface ChatMessage {

@@ -267,7 +267,6 @@ export function BoardStylePicker({
                       type="button"
                       onClick={() => {
                         setBoardThemeId(theme.id);
-                        soundFX.playMove();
                       }}
                       className={`group rounded p-1 sm:p-1.5 border text-left transition-colors flex flex-col items-center gap-1 ${
                         active

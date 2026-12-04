@@ -61,7 +61,7 @@ export function ChessPiece({
         />
       )}
 
-      {styleDef.id === 'classic' && (
+      {(styleDef.id === 'classic' || styleDef.id === 'royal') && (
         <ClassicPiece
           type={type}
           isWhite={isWhite}
@@ -72,7 +72,7 @@ export function ChessPiece({
         />
       )}
 
-      {styleDef.id === 'alpha' && (
+      {(styleDef.id === 'alpha' || styleDef.id === 'sandstone') && (
         <AlphaPiece
           type={type}
           isWhite={isWhite}
@@ -83,7 +83,7 @@ export function ChessPiece({
         />
       )}
 
-      {styleDef.id === 'wood' && (
+      {(styleDef.id === 'wood' || styleDef.id === 'marble') && (
         <WoodPiece
           type={type}
           isWhite={isWhite}
@@ -94,7 +94,7 @@ export function ChessPiece({
         />
       )}
 
-      {styleDef.id === 'icy' && (
+      {(styleDef.id === 'icy' || styleDef.id === 'glass') && (
         <IcyPiece
           type={type}
           isWhite={isWhite}

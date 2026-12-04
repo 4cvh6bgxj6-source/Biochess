@@ -6,6 +6,7 @@ import { BOT_DEFINITIONS, type GamePlayerInfo, type PieceColor, type TimeControl
 import { countryCodeToFlag } from '@/lib/world-languages';
 import type { UiDictionary } from '@/lib/i18n';
 import { ChessPiece } from './ChessPiece';
+import { ChessTitleBadge } from './ChessTitleBadge';
 
 interface PlayerBarProps {
   player: GamePlayerInfo;
@@ -76,6 +77,7 @@ export function PlayerBar({
                 {flagBadge}
               </span>
             )}
+            <ChessTitleBadge elo={player.elo} size="xs" />
             <span className="font-bold text-white truncate">{player.username}</span>
             <span className="text-[#9E9D9A] font-mono-tabular text-xs shrink-0">
               ({player.elo})
