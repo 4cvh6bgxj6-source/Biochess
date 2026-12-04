@@ -279,6 +279,10 @@ export function ChessApp() {
       })
       .catch((err: Error) => {
         console.error('ELO settlement warning:', err);
+        if (err.message.toLowerCase().includes('permission')) {
+          settledGameIdsRef.current.add(gameDoc.id);
+          return;
+        }
         scheduleRetry();
       })
       .finally(() => {
@@ -421,7 +425,7 @@ export function ChessApp() {
             pendingPresenceSentAtRef.current = 0;
             const midpoint = Math.round((sentAt + now) / 2);
             const rawOffset = seenAt - midpoint;
-            const boundedOffset = Math.abs(rawOffset) > 2000 && Math.abs(rawOffset) < 86400000 * 30 ? rawOffset : 0;
+            const boundedOffset = Math.abs(rawOffset) > 250 && Math.abs(rawOffset) < 86400000 * 30 ? rawOffset : 0;
             clockOffsetMsRef.current = boundedOffset;
             setClockOffsetMs(boundedOffset);
           } else {
@@ -809,6 +813,24 @@ export function ChessApp() {
     isClockRunning && liveClock && activeGame && liveClock.gameId === activeGame.id
       ? liveClock.b
       : (activeGame?.blackTimeMs ?? 0);
+
+  const confirmedCheckmate = useMemo(() => {
+    if (
+      !activeGameDoc ||
+      activeGameDoc.id !== activeGame?.id ||
+      activeGameDoc.status !== 'checkmate' ||
+      activeGameDoc.hasPendingWrites
+    ) {
+      return null;
+    }
+    const loserColor: PieceColor | null =
+      activeGameDoc.winner === 'w'
+        ? 'b'
+        : activeGameDoc.winner === 'b'
+          ? 'w'
+          : activeGameDoc.turn;
+    return loserColor ? { gameId: activeGameDoc.id, loserColor } : null;
+  }, [activeGameDoc, activeGame?.id]);
 
   useEffect(() => {
     authUserRef.current = authUser;
@@ -1206,7 +1228,8 @@ export function ChessApp() {
           expectedMovesCount >= 1 &&
           commitGame.lastMoveAt > 0
         ) {
-          const syncedNow = Date.now() + clockOffsetMsRef.current;
+          const moveInstantMs = item.move.timestamp > 0 ? item.move.timestamp : Date.now();
+          const syncedNow = moveInstantMs + clockOffsetMsRef.current;
           const elapsed = Math.max(0, syncedNow - commitGame.lastMoveAt);
           if (commitGame.turn === 'w') {
             liveWhiteMs = Math.max(0, commitGame.whiteTimeMs - elapsed);
@@ -1243,7 +1266,7 @@ export function ChessApp() {
             );
             setOptimisticMoves([...optimisticMovesRef.current]);
             setGameError(res.error);
-            setTimeout(() => setGameError(null), 3000);
+            setTimeout(() => setGameError(null), 3500);
             break;
           }
 
@@ -1282,7 +1305,7 @@ export function ChessApp() {
           );
           setOptimisticMoves([...optimisticMovesRef.current]);
           console.error('Move submission warning:', err);
-          setGameError(getUiDict(activeLangRef.current).errMoveFailed);
+          setGameError(getUiDict(activeLangRef.current).errMoveServer);
           setTimeout(() => setGameError(null), 3500);
           break;
         }
@@ -1354,6 +1377,26 @@ export function ChessApp() {
       if (!previewRes) return;
 
       const nextPly = effectivePlyBase + 1;
+
+      if (!docSnap.isBotGame) {
+        const myColor: PieceColor | null =
+          docSnap.whiteUid === currentUser.uid
+            ? 'w'
+            : docSnap.blackUid === currentUser.uid
+              ? 'b'
+              : null;
+        if (!myColor || movingColor !== myColor) {
+          return;
+        }
+      }
+
+      if (
+        optimisticMovesRef.current.some((q) => q.gameId === gameId && q.ply === nextPly) ||
+        pendingCommitQueueRef.current.some((q) => q.gameId === gameId && q.ply === nextPly)
+      ) {
+        return;
+      }
+
       lastLocallyPlayedMoveRef.current = { gameId, ply: nextPly };
 
       const isOver = previewChess.isGameOver();
@@ -1649,6 +1692,7 @@ export function ChessApp() {
                 whiteTimeMs={whiteTimeMs}
                 blackTimeMs={blackTimeMs}
                 isBoardSynced={isBoardSynced}
+                confirmedCheckmate={confirmedCheckmate}
                 muted={muted}
                 onToggleMute={handleToggleMute}
                 onMove={handlePlayerMove}

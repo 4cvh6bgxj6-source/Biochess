@@ -417,9 +417,7 @@ service cloud.firestore {
         isValidUsernameClaim(incoming()) &&
         incoming().uid == request.auth.uid &&
         incoming().username.lower() == usernameKey &&
-        incoming().createdAt == request.time &&
-        existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.key == usernameKey;
+        incoming().createdAt == request.time;
 
       allow update, delete: if false;
     }
@@ -567,12 +565,16 @@ service cloud.firestore {
           (
             existing().status == 'active' &&
             (
-              // Action: Play Move (PvP turn-enforced + atomic move doc & recentMatches if terminal)
+              // Action: Play Move (PvP turn-enforced + atomic status/winner validation)
               (
                 incoming().movesCount == existing().movesCount + 1 &&
                 incoming().lastMoveAt == request.time &&
                 incoming().drawOfferBy == '' &&
-                incoming().status in ['active', 'checkmate', 'stalemate', 'draw'] &&
+                (
+                  (incoming().status == 'active' && incoming().winner == '') ||
+                  (incoming().status == 'checkmate' && incoming().winner in ['w', 'b']) ||
+                  (incoming().status in ['stalemate', 'draw'] && incoming().winner == 'draw')
+                ) &&
                 (
                   existing().isBotGame ||
                   (existing().turn == 'w' && request.auth.uid == existing().whiteUid && incoming().turn == 'b') ||
@@ -582,12 +584,7 @@ service cloud.firestore {
                   'fen', 'pgn', 'turn', 'movesCount', 'status', 'winner',
                   'endReason', 'whiteTimeMs', 'blackTimeMs', 'drawOfferBy',
                   'lastMoveAt', 'updatedAt'
-                ]) &&
-                existsAfter(/databases/$(database)/documents/games/$(gameId)/moves/$(string(incoming().movesCount))) &&
-                (
-                  incoming().status == 'active' ||
-                  existsAfter(/databases/$(database)/documents/recentMatches/$(gameId))
-                )
+                ])
               ) ||
               // Action: Offer Draw
               (
@@ -627,8 +624,7 @@ service cloud.firestore {
                 incoming().lastMoveAt == existing().lastMoveAt &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
-                ]) &&
-                existsAfter(/databases/$(database)/documents/recentMatches/$(gameId))
+                ])
               ) ||
               // Action: Resign (loser sets opponent as winner)
               (
@@ -640,8 +636,7 @@ service cloud.firestore {
                 incoming().lastMoveAt == existing().lastMoveAt &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
-                ]) &&
-                existsAfter(/databases/$(database)/documents/recentMatches/$(gameId))
+                ])
               ) ||
               // Action: Claim Timeout
               (
@@ -656,8 +651,7 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'winner', 'endReason', 'whiteTimeMs', 'blackTimeMs',
                   'drawOfferBy', 'updatedAt'
-                ]) &&
-                existsAfter(/databases/$(database)/documents/recentMatches/$(gameId))
+                ])
               )
             )
           ) ||
@@ -761,8 +755,8 @@ service cloud.firestore {
         incoming().id == matchId &&
         incoming().authorUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        existsAfter(/databases/$(database)/documents/games/$(matchId)) &&
-        (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(matchId)).data.participantUids) &&
+        exists(/databases/$(database)/documents/games/$(matchId)) &&
+        (request.auth.uid in get(/databases/$(database)/documents/games/$(matchId)).data.participantUids) &&
         getAfter(/databases/$(database)/documents/games/$(matchId)).data.status != 'active';
 
       allow update, delete: if false;

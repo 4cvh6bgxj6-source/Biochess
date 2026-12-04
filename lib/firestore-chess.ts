@@ -46,7 +46,30 @@ import {
 } from './chess-bot';
 import { getLocalizedBotDrawReply } from './bot-dialogue';
 import { db, handleFirestoreError, OperationType } from './firebase';
-import { normalizeUiLang, type SupportedUiLang } from './i18n';
+import { getUiDict, normalizeUiLang, type SupportedUiLang } from './i18n';
+
+export type MoveSubmissionErrorCode =
+  | 'illegal_move'
+  | 'time_expired'
+  | 'connection'
+  | 'game_ended'
+  | 'server_error'
+  | 'sync_error';
+
+export type SubmitMoveResult =
+  | {
+      ok: true;
+      nextStatus: GameStatus;
+      movedColor: PieceColor;
+      captured?: string;
+      inCheck: boolean;
+      quality: GameMove['quality'];
+    }
+  | {
+      ok: false;
+      errorCode: MoveSubmissionErrorCode;
+      error: string;
+    };
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 export const MIN_ELO = 100;
@@ -600,6 +623,7 @@ export interface GameDocSnapshot {
   lastMoveAtMs: number;
   createdAtMs: number;
   updatedAtMs: number;
+  hasPendingWrites?: boolean;
 }
 
 function mapUserDocToSummary(data: Record<string, unknown>): PlayerSummary {
@@ -667,6 +691,92 @@ function mapGameDoc(id: string, data: Record<string, unknown>): GameDocSnapshot 
   };
 }
 
+export function classifyMoveFirestoreError(
+  error: unknown,
+  isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true
+): MoveSubmissionErrorCode {
+  if (isOnline === false) {
+    return 'connection';
+  }
+  const errCode =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const errMsg =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : typeof error === 'string'
+        ? error.toLowerCase()
+        : '';
+
+  if (
+    errCode === 'unavailable' ||
+    errCode === 'deadline-exceeded' ||
+    errMsg.includes('offline') ||
+    errMsg.includes('network')
+  ) {
+    return 'connection';
+  }
+  if (errCode === 'aborted' || errCode === 'already-exists') {
+    return 'sync_error';
+  }
+  return 'server_error';
+}
+
+export function computeMoveOutcome(
+  chess: Chess,
+  movingColor: PieceColor,
+  whiteUsername: string,
+  blackUsername: string,
+  lang?: string
+): {
+  status: GameStatus;
+  winner: PieceColor | 'draw' | '';
+  endReason: string;
+} {
+  const t = getFsText(lang);
+  if (chess.isCheckmate()) {
+    return {
+      status: 'checkmate',
+      winner: movingColor,
+      endReason: t.checkmateWins(movingColor === 'w' ? whiteUsername : blackUsername),
+    };
+  }
+  if (chess.isStalemate()) {
+    return {
+      status: 'stalemate',
+      winner: 'draw',
+      endReason: t.stalemateDraw,
+    };
+  }
+  if (chess.isThreefoldRepetition()) {
+    return {
+      status: 'draw',
+      winner: 'draw',
+      endReason: t.repetitionDraw,
+    };
+  }
+  if (chess.isInsufficientMaterial()) {
+    return {
+      status: 'draw',
+      winner: 'draw',
+      endReason: t.insufficientDraw,
+    };
+  }
+  if (chess.isDraw()) {
+    return {
+      status: 'draw',
+      winner: 'draw',
+      endReason: t.fiftyMoveDraw,
+    };
+  }
+  return {
+    status: 'active',
+    winner: '',
+    endReason: '',
+  };
+}
+
 export function assembleGameState(
   docSnap: GameDocSnapshot,
   moves: GameMove[],
@@ -728,9 +838,17 @@ export async function registerBioChessUsername(
   const country = sanitizeCountryCode(rawCountry) || 'US';
 
   const usernamePath = `usernames/${v.key}`;
+  let claimOwnedByMe = false;
   try {
-    const existingClaim = await getDoc(doc(db, 'usernames', v.key));
-    if (existingClaim.exists()) {
+    const [existingUserSnap, existingClaim] = await Promise.all([
+      getDoc(doc(db, 'users', uid)),
+      getDoc(doc(db, 'usernames', v.key)),
+    ]);
+    if (existingUserSnap.exists()) {
+      return { ok: true, profile: mapUserDocToSummary(existingUserSnap.data()) };
+    }
+    claimOwnedByMe = existingClaim.exists() && existingClaim.data()?.uid === uid;
+    if (existingClaim.exists() && !claimOwnedByMe) {
       return { ok: false, error: t.usernameTaken };
     }
   } catch (error) {
@@ -739,11 +857,13 @@ export async function registerBioChessUsername(
 
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'usernames', v.key), {
-      uid,
-      username: v.username,
-      createdAt: serverTimestamp(),
-    });
+    if (!claimOwnedByMe) {
+      batch.set(doc(db, 'usernames', v.key), {
+        uid,
+        username: v.username,
+        createdAt: serverTimestamp(),
+      });
+    }
     batch.set(doc(db, 'users', uid), {
       uid,
       username: v.username,
@@ -1101,7 +1221,9 @@ export function subscribeGameRoom(
         onGame(null);
         return;
       }
-      onGame(mapGameDoc(snap.id, snap.data()));
+      const mapped = mapGameDoc(snap.id, snap.data());
+      mapped.hasPendingWrites = snap.metadata.hasPendingWrites;
+      onGame(mapped);
     },
     (error) => {
       try {
@@ -1544,11 +1666,17 @@ export async function submitMoveToFirestore(params: {
   botChatText?: string | null;
   expectedMovesCount?: number;
   lang?: string;
-}): Promise<{ ok: true; nextStatus: GameStatus; movedColor: PieceColor; captured?: string; inCheck: boolean; quality: GameMove['quality'] } | { ok: false; error: string }> {
+}): Promise<SubmitMoveResult> {
   const { game, uid, from, to, promotion, liveWhiteMs, liveBlackMs, botChatText, expectedMovesCount, lang } = params;
   const t = getFsText(lang);
+  const uiDict = getUiDict(lang);
+
   if (game.status !== 'active') {
-    return { ok: false, error: t.gameEnded };
+    return { ok: false, errorCode: 'game_ended', error: uiDict.errMoveGameEnded };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, errorCode: 'connection', error: uiDict.errMoveConnection };
   }
 
   // Pre-validate locally and pre-compute move quality outside the Firestore transaction
@@ -1570,10 +1698,10 @@ export async function submitMoveToFirestore(params: {
       ...(promotion ? { promotion } : isPawnPromotion ? { promotion: 'q' } : {}),
     });
   } catch {
-    return { ok: false, error: t.invalidMove };
+    return { ok: false, errorCode: 'illegal_move', error: uiDict.errMoveIllegal };
   }
   if (!preMoveRes) {
-    return { ok: false, error: t.invalidMove };
+    return { ok: false, errorCode: 'illegal_move', error: uiDict.errMoveIllegal };
   }
 
   const preBaseMovesCount = Math.max(
@@ -1581,14 +1709,22 @@ export async function submitMoveToFirestore(params: {
     typeof expectedMovesCount === 'number' && Number.isFinite(expectedMovesCount) ? expectedMovesCount : 0
   );
 
-  const preEvalResult = evaluatePlayedMove(
-    game.fen,
-    from,
-    to,
-    preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-    prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
-    preBaseMovesCount
-  );
+  let preEvalResult: { quality: GameMove['quality']; cpLoss: number } = {
+    quality: 'good',
+    cpLoss: 0,
+  };
+  try {
+    preEvalResult = evaluatePlayedMove(
+      game.fen,
+      from,
+      to,
+      preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+      prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
+      preBaseMovesCount
+    );
+  } catch {
+    preEvalResult = { quality: 'good', cpLoss: 0 };
+  }
 
   const gameRef = doc(db, 'games', game.id);
   const recentRef = doc(db, 'recentMatches', game.id);
@@ -1598,18 +1734,67 @@ export async function submitMoveToFirestore(params: {
     runTransaction(db, async (tx) => {
       const latestSnap = await tx.get(gameRef);
       if (!latestSnap.exists()) {
-        return { ok: false as const, error: t.gameNotFound };
+        return {
+          ok: false as const,
+          errorCode: 'server_error' as const,
+          error: uiDict.errMoveServer,
+        };
       }
 
       const latest = mapGameDoc(latestSnap.id, latestSnap.data());
+
+      // Check idempotency if the expected ply was already committed by an earlier attempt
+      if (
+        typeof expectedMovesCount === 'number' &&
+        Number.isFinite(expectedMovesCount) &&
+        latest.movesCount === expectedMovesCount + 1
+      ) {
+        const committedMoveRef = doc(db, 'games', latest.id, 'moves', String(expectedMovesCount + 1));
+        const committedMoveSnap = await tx.get(committedMoveRef);
+        if (committedMoveSnap.exists()) {
+          const md = committedMoveSnap.data();
+          if (md.authorUid === uid && md.from === from && md.to === to) {
+            const sanStr = String(md.san || '');
+            return {
+              ok: true as const,
+              nextStatus: latest.status,
+              movedColor: (md.color === 'b' ? 'b' : 'w') as PieceColor,
+              captured: md.captured ? String(md.captured) : undefined,
+              inCheck: sanStr.includes('+') || sanStr.includes('#'),
+              quality: (md.quality as GameMove['quality']) || 'good',
+            };
+          }
+        }
+      }
+
       if (latest.status !== 'active') {
-        return { ok: false as const, error: t.gameEnded };
+        return {
+          ok: false as const,
+          errorCode: 'game_ended' as const,
+          error: uiDict.errMoveGameEnded,
+        };
+      }
+
+      if (
+        typeof expectedMovesCount === 'number' &&
+        Number.isFinite(expectedMovesCount) &&
+        latest.movesCount !== expectedMovesCount
+      ) {
+        return {
+          ok: false as const,
+          errorCode: 'sync_error' as const,
+          error: uiDict.errMoveSync,
+        };
       }
 
       if (!latest.isBotGame) {
         const expectedTurnUid = latest.turn === 'w' ? latest.whiteUid : latest.blackUid;
         if (expectedTurnUid !== uid) {
-          return { ok: false as const, error: t.moveAlreadyUpdated };
+          return {
+            ok: false as const,
+            errorCode: 'sync_error' as const,
+            error: uiDict.errMoveSync,
+          };
         }
       }
 
@@ -1623,7 +1808,11 @@ export async function submitMoveToFirestore(params: {
       const movingColor = chess.turn();
 
       if (!latest.isBotGame && movingColor !== latest.turn) {
-        return { ok: false as const, error: t.moveAlreadyUpdated };
+        return {
+          ok: false as const,
+          errorCode: 'sync_error' as const,
+          error: uiDict.errMoveSync,
+        };
       }
 
       let moveRes;
@@ -1639,21 +1828,33 @@ export async function submitMoveToFirestore(params: {
           ...(promotion ? { promotion } : isPawnPromotion ? { promotion: 'q' } : {}),
         });
       } catch {
-        return { ok: false as const, error: t.invalidMove };
+        return {
+          ok: false as const,
+          errorCode: 'illegal_move' as const,
+          error: uiDict.errMoveIllegal,
+        };
       }
       if (!moveRes) {
-        return { ok: false as const, error: t.invalidMove };
+        return {
+          ok: false as const,
+          errorCode: 'illegal_move' as const,
+          error: uiDict.errMoveIllegal,
+        };
       }
 
       const baseMovesCount = latest.movesCount;
-      const tc = TIME_CONTROLS[latest.timeControl];
+      const tc = TIME_CONTROLS[latest.timeControl] || TIME_CONTROLS.blitz_5_0;
       const isDummyTraining = Boolean(latest.isBotGame && latest.botId === 'dummy');
       const isClockedActiveTurn =
         !isDummyTraining && latest.timeControl !== 'unlimited' && baseMovesCount >= 1;
 
       const moverRemainingBeforeMove = movingColor === 'w' ? liveWhiteMs : liveBlackMs;
       if (isClockedActiveTurn && moverRemainingBeforeMove <= 0) {
-        return { ok: false as const, error: t.timeExpired };
+        return {
+          ok: false as const,
+          errorCode: 'time_expired' as const,
+          error: uiDict.errMoveTimeout,
+        };
       }
 
       let nextWhiteMs = Math.max(
@@ -1672,33 +1873,16 @@ export async function submitMoveToFirestore(params: {
         }
       }
 
-      let nextStatus: GameStatus = 'active';
-      let nextWinner: PieceColor | 'draw' | '' = '';
-      let nextEndReason = '';
-
-      if (chess.isCheckmate()) {
-        nextStatus = 'checkmate';
-        nextWinner = movingColor;
-        nextEndReason = t.checkmateWins(
-          movingColor === 'w' ? latest.whiteUsername : latest.blackUsername
-        );
-      } else if (chess.isStalemate()) {
-        nextStatus = 'stalemate';
-        nextWinner = 'draw';
-        nextEndReason = t.stalemateDraw;
-      } else if (chess.isThreefoldRepetition()) {
-        nextStatus = 'draw';
-        nextWinner = 'draw';
-        nextEndReason = t.repetitionDraw;
-      } else if (chess.isInsufficientMaterial()) {
-        nextStatus = 'draw';
-        nextWinner = 'draw';
-        nextEndReason = t.insufficientDraw;
-      } else if (chess.isDraw()) {
-        nextStatus = 'draw';
-        nextWinner = 'draw';
-        nextEndReason = t.fiftyMoveDraw;
-      }
+      const outcome = computeMoveOutcome(
+        chess,
+        movingColor,
+        latest.whiteUsername,
+        latest.blackUsername,
+        lang
+      );
+      const nextStatus = outcome.status;
+      const nextWinner = outcome.winner;
+      const nextEndReason = outcome.endReason;
 
       let recentAlreadyExists = false;
       if (nextStatus !== 'active') {
@@ -1706,17 +1890,21 @@ export async function submitMoveToFirestore(params: {
         recentAlreadyExists = recentSnap.exists();
       }
 
-      const evalResult =
-        latest.fen === game.fen
-          ? preEvalResult
-          : evaluatePlayedMove(
-              latest.fen,
-              from,
-              to,
-              moveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-              undefined,
-              baseMovesCount
-            );
+      let evalResult = preEvalResult;
+      if (latest.fen !== game.fen) {
+        try {
+          evalResult = evaluatePlayedMove(
+            latest.fen,
+            from,
+            to,
+            moveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+            undefined,
+            baseMovesCount
+          );
+        } catch {
+          evalResult = { quality: 'good', cpLoss: 0 };
+        }
+      }
 
       const nextPly = baseMovesCount + 1;
       const moveDocId = String(nextPly);
@@ -1733,7 +1921,7 @@ export async function submitMoveToFirestore(params: {
         color: movingColor,
         captured: moveRes.captured ? String(moveRes.captured).slice(0, 2) : '',
         promotion: moveRes.promotion ? String(moveRes.promotion).slice(0, 2) : '',
-        quality: evalResult.quality,
+        quality: evalResult.quality || 'good',
         cpLoss: safeCpLoss,
         authorUid: uid,
         createdAt: serverTimestamp(),
@@ -1793,7 +1981,7 @@ export async function submitMoveToFirestore(params: {
         movedColor: movingColor,
         captured: moveRes.captured,
         inCheck: chess.inCheck(),
-        quality: evalResult.quality,
+        quality: evalResult.quality || 'good',
       };
     });
 
@@ -1805,7 +1993,7 @@ export async function submitMoveToFirestore(params: {
       lastError = error;
       const errCode =
         typeof error === 'object' && error !== null && 'code' in error
-          ? String((error as { code?: unknown }).code || '')
+          ? String((error as { code?: unknown }).code || '').toLowerCase()
           : '';
       const isTransient =
         errCode === 'aborted' ||
@@ -1819,7 +2007,7 @@ export async function submitMoveToFirestore(params: {
     }
   }
 
-  // Handle concurrent game-end / turn mismatch cleanly by checking authoritative server state
+  // Handle concurrent game-end, idempotent network drop, or turn mismatch cleanly
   try {
     let latestSnap;
     try {
@@ -1828,22 +2016,58 @@ export async function submitMoveToFirestore(params: {
       latestSnap = await getDoc(gameRef);
     }
     if (!latestSnap.exists()) {
-      return { ok: false, error: t.gameNotFound };
+      return { ok: false, errorCode: 'server_error', error: uiDict.errMoveServer };
     }
     const latestData = latestSnap.data();
+    const latestMovesCount =
+      typeof latestData.movesCount === 'number' ? latestData.movesCount : 0;
+
+    if (latestMovesCount >= preBaseMovesCount + 1) {
+      try {
+        const committedSnap = await getDoc(
+          doc(db, 'games', game.id, 'moves', String(preBaseMovesCount + 1))
+        );
+        if (committedSnap.exists()) {
+          const md = committedSnap.data();
+          if (md.authorUid === uid && md.from === from && md.to === to) {
+            const sanStr = String(md.san || '');
+            return {
+              ok: true,
+              nextStatus: (latestData.status as GameStatus) || 'active',
+              movedColor: md.color === 'b' ? 'b' : 'w',
+              captured: md.captured ? String(md.captured) : undefined,
+              inCheck: sanStr.includes('+') || sanStr.includes('#'),
+              quality: (md.quality as GameMove['quality']) || 'good',
+            };
+          }
+        }
+      } catch {
+        // continue to status / sync checks below
+      }
+    }
+
     if (latestData.status !== 'active') {
-      return { ok: false, error: t.gameEnded };
+      return { ok: false, errorCode: 'game_ended', error: uiDict.errMoveGameEnded };
     }
     if (
       (!latestData.isBotGame && latestData.turn !== preMovingColor) ||
-      (typeof latestData.movesCount === 'number' && latestData.movesCount >= preBaseMovesCount + 1)
+      latestMovesCount >= preBaseMovesCount + 1
     ) {
-      return { ok: false, error: t.moveAlreadyUpdated };
+      return { ok: false, errorCode: 'sync_error', error: uiDict.errMoveSync };
     }
   } catch {
-    // fall through to standard handler if server check itself fails
+    // fall through to categorized error below
   }
-  handleFirestoreError(lastError, OperationType.WRITE, `games/${game.id}`);
+
+  console.error('[BioChess][Move] Move transaction failed:', lastError);
+  const classifiedCode = classifyMoveFirestoreError(lastError);
+  const classifiedMsg =
+    classifiedCode === 'connection'
+      ? uiDict.errMoveConnection
+      : classifiedCode === 'sync_error'
+        ? uiDict.errMoveSync
+        : uiDict.errMoveServer;
+  return { ok: false, errorCode: classifiedCode, error: classifiedMsg };
 }
 
 export async function runBotTurnInFirestore(params: {
@@ -2002,51 +2226,64 @@ export async function resignGameInFirestore(
 ): Promise<void> {
   if (game.status !== 'active') return;
   const t = getFsText(lang);
-  try {
-    const latestSnap = await getDoc(doc(db, 'games', game.id));
-    if (!latestSnap.exists() || latestSnap.data().status !== 'active') return;
-  } catch {
-    // proceed and let server rule arbitrate
-  }
-
-  const winner: PieceColor = myColor === 'w' ? 'b' : 'w';
-  const endReason = t.resignedReason(myUsername).slice(0, 200);
+  const gameRef = doc(db, 'games', game.id);
+  const recentRef = doc(db, 'recentMatches', game.id);
   const msgId = makeEntityId('msg');
+  const msgRef = doc(db, 'games', game.id, 'messages', msgId);
 
   try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'games', game.id), {
-      status: 'resigned',
-      winner,
-      endReason,
-      drawOfferBy: '',
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const latestSnap = await tx.get(gameRef);
+      if (!latestSnap.exists()) return;
+      const latest = mapGameDoc(latestSnap.id, latestSnap.data());
+      if (latest.status !== 'active') return;
+
+      const recentSnap = await tx.get(recentRef);
+      const actualMyColor: PieceColor =
+        !latest.whiteIsBot && latest.whiteUid === uid
+          ? 'w'
+          : !latest.blackIsBot && latest.blackUid === uid
+            ? 'b'
+            : myColor;
+      const winner: PieceColor = actualMyColor === 'w' ? 'b' : 'w';
+      const endReason = t.resignedReason(myUsername).slice(0, 200);
+      const safeWhiteName = (latest.whiteUsername.trim() || t.whiteFallback).slice(0, 32).padEnd(2, '_');
+      const safeBlackName = (latest.blackUsername.trim() || t.blackFallback).slice(0, 32).padEnd(2, '_');
+
+      tx.update(gameRef, {
+        status: 'resigned',
+        winner,
+        endReason,
+        drawOfferBy: '',
+        updatedAt: serverTimestamp(),
+      });
+      if (!recentSnap.exists()) {
+        tx.set(recentRef, {
+          id: latest.id,
+          white: safeWhiteName,
+          black: safeBlackName,
+          winner,
+          status: 'resigned',
+          endReason,
+          movesCount: latest.movesCount,
+          timeControl: latest.timeControl,
+          isBotGame: latest.isBotGame,
+          authorUid: uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+      tx.set(msgRef, {
+        id: msgId,
+        sender: 'BioChess',
+        authorUid: uid,
+        text: endReason,
+        kind: 'system',
+        createdAt: serverTimestamp(),
+      });
     });
-    batch.set(doc(db, 'recentMatches', game.id), {
-      id: game.id,
-      white: game.white.username.slice(0, 32),
-      black: game.black.username.slice(0, 32),
-      winner,
-      status: 'resigned',
-      endReason,
-      movesCount: game.moves.length,
-      timeControl: game.timeControl,
-      isBotGame: game.isBotGame,
-      authorUid: uid,
-      createdAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'games', game.id, 'messages', msgId), {
-      id: msgId,
-      sender: 'BioChess',
-      authorUid: uid,
-      text: endReason,
-      kind: 'system',
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
   } catch (error) {
     try {
-      const latestSnap = await getDoc(doc(db, 'games', game.id));
+      const latestSnap = await getDoc(gameRef);
       if (latestSnap.exists() && latestSnap.data().status !== 'active') {
         return;
       }
@@ -2231,60 +2468,82 @@ export async function respondDrawInFirestore(
 ): Promise<void> {
   if (game.status !== 'active' || !game.drawOfferBy) return;
   const t = getFsText(lang);
+  const gameRef = doc(db, 'games', game.id);
+  const recentRef = doc(db, 'recentMatches', game.id);
   const msgId = makeEntityId('msg');
+  const msgRef = doc(db, 'games', game.id, 'messages', msgId);
 
   try {
-    const batch = writeBatch(db);
-    if (accept) {
-      const endReason = t.drawAgreedReason;
-      batch.update(doc(db, 'games', game.id), {
-        status: 'draw',
-        winner: 'draw',
-        endReason,
-        drawOfferBy: '',
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'recentMatches', game.id), {
-        id: game.id,
-        white: game.white.username.slice(0, 32),
-        black: game.black.username.slice(0, 32),
-        winner: 'draw',
-        status: 'draw',
-        endReason,
-        movesCount: game.moves.length,
-        timeControl: game.timeControl,
-        isBotGame: game.isBotGame,
-        authorUid: uid,
-        createdAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'games', game.id, 'messages', msgId), {
-        id: msgId,
-        sender: game.isBotGame ? responderName.slice(0, 32) : 'BioChess',
-        authorUid: uid,
-        text: game.isBotGame
-          ? getLocalizedBotDrawReply(true, lang)
-          : t.drawAcceptedMsg,
-        kind: game.isBotGame ? 'bot' : 'system',
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      batch.update(doc(db, 'games', game.id), {
-        drawOfferBy: '',
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, 'games', game.id, 'messages', msgId), {
-        id: msgId,
-        sender: game.isBotGame ? responderName.slice(0, 32) : 'BioChess',
-        authorUid: uid,
-        text: game.isBotGame
-          ? getLocalizedBotDrawReply(false, lang)
-          : t.drawDeclinedMsg(responderName).slice(0, 400),
-        kind: game.isBotGame ? 'bot' : 'system',
-        createdAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const latestSnap = await tx.get(gameRef);
+      if (!latestSnap.exists()) return;
+      const latest = mapGameDoc(latestSnap.id, latestSnap.data());
+      if (latest.status !== 'active' || !latest.drawOfferBy) return;
+
+      if (accept) {
+        const recentSnap = await tx.get(recentRef);
+        const endReason = t.drawAgreedReason.slice(0, 200);
+        const safeWhiteName = (latest.whiteUsername.trim() || t.whiteFallback).slice(0, 32).padEnd(2, '_');
+        const safeBlackName = (latest.blackUsername.trim() || t.blackFallback).slice(0, 32).padEnd(2, '_');
+
+        tx.update(gameRef, {
+          status: 'draw',
+          winner: 'draw',
+          endReason,
+          drawOfferBy: '',
+          updatedAt: serverTimestamp(),
+        });
+        if (!recentSnap.exists()) {
+          tx.set(recentRef, {
+            id: latest.id,
+            white: safeWhiteName,
+            black: safeBlackName,
+            winner: 'draw',
+            status: 'draw',
+            endReason,
+            movesCount: latest.movesCount,
+            timeControl: latest.timeControl,
+            isBotGame: latest.isBotGame,
+            authorUid: uid,
+            createdAt: serverTimestamp(),
+          });
+        }
+        tx.set(msgRef, {
+          id: msgId,
+          sender: latest.isBotGame ? responderName.slice(0, 32) : 'BioChess',
+          authorUid: uid,
+          text: latest.isBotGame
+            ? getLocalizedBotDrawReply(true, lang)
+            : t.drawAcceptedMsg,
+          kind: latest.isBotGame ? 'bot' : 'system',
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(gameRef, {
+          drawOfferBy: '',
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(msgRef, {
+          id: msgId,
+          sender: latest.isBotGame ? responderName.slice(0, 32) : 'BioChess',
+          authorUid: uid,
+          text: latest.isBotGame
+            ? getLocalizedBotDrawReply(false, lang)
+            : t.drawDeclinedMsg(responderName).slice(0, 400),
+          kind: latest.isBotGame ? 'bot' : 'system',
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
+    try {
+      const latestSnap = await getDoc(gameRef);
+      if (latestSnap.exists() && latestSnap.data().status !== 'active') {
+        return;
+      }
+    } catch {
+      // ignore
+    }
     handleFirestoreError(error, OperationType.WRITE, `games/${game.id}`);
   }
 }
@@ -2589,7 +2848,22 @@ export async function settleMyEloForGame(uid: string, gameDoc: GameDocSnapshot):
         tx.get(gameRef),
       ]);
       if (!userSnap.exists() || !latestGameSnap.exists()) return false;
-      const latestGame = mapGameDoc(latestGameSnap.id, latestGameSnap.data());
+      const rawGameData = latestGameSnap.data();
+      const hasCurrentGameSchema =
+        typeof rawGameData.whiteIsBot === 'boolean' &&
+        typeof rawGameData.blackIsBot === 'boolean' &&
+        typeof rawGameData.rematchGameId === 'string' &&
+        typeof rawGameData.botId === 'string' &&
+        typeof rawGameData.whiteEloApplied === 'boolean' &&
+        typeof rawGameData.blackEloApplied === 'boolean' &&
+        typeof rawGameData.drawOfferBy === 'string' &&
+        typeof rawGameData.rematchRequestedBy === 'string' &&
+        Array.isArray(rawGameData.participantUids);
+      if (!hasCurrentGameSchema) {
+        return true;
+      }
+
+      const latestGame = mapGameDoc(latestGameSnap.id, rawGameData);
       if (latestGame.status === 'active') return false;
       if ((isWhite && latestGame.whiteEloApplied) || (isBlack && latestGame.blackEloApplied)) {
         return true;

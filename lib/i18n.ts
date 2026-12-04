@@ -264,6 +264,12 @@ export interface UiDictionary {
   errGoogleAuthDisabled: string;
   errGoogleLoginFailed: string;
   errMoveFailed: string;
+  errMoveIllegal: string;
+  errMoveTimeout: string;
+  errMoveConnection: string;
+  errMoveGameEnded: string;
+  errMoveServer: string;
+  errMoveSync: string;
   errRematchFailed: string;
 }
 
@@ -512,7 +518,13 @@ const IT: UiDictionary = {
   errGoogleAuthDisabled:
     'Accesso Google non abilitato su Firebase Console (Authentication → Sign-in method).',
   errGoogleLoginFailed: 'Accesso con Google non riuscito{code}. Riprova.',
-  errMoveFailed: 'Impossibile completare la mossa: controlla connessione o orologio.',
+  errMoveFailed: 'Errore durante l’invio della mossa. Riprova.',
+  errMoveIllegal: 'Mossa illegale secondo le regole degli scacchi.',
+  errMoveTimeout: 'Tempo scaduto prima che la mossa venisse registrata.',
+  errMoveConnection: 'Problema di connessione: verifica la rete e riprova.',
+  errMoveGameEnded: 'Partita già terminata.',
+  errMoveServer: 'Errore del server durante il salvataggio della mossa.',
+  errMoveSync: 'Errore di sincronizzazione: stato della scacchiera aggiornato.',
   errRematchFailed: 'Impossibile avviare la rivincita al momento{reason}. Riprova.',
 };
 
@@ -761,7 +773,13 @@ const EN: UiDictionary = {
   errGoogleAuthDisabled:
     'Google Sign-In is not enabled in Firebase Console (Authentication → Sign-in method).',
   errGoogleLoginFailed: 'Google Sign-In failed{code}. Please try again.',
-  errMoveFailed: 'Could not complete the move: check your connection or clock.',
+  errMoveFailed: 'Error while submitting the move. Please try again.',
+  errMoveIllegal: 'Illegal move.',
+  errMoveTimeout: 'Time expired before the move could be recorded.',
+  errMoveConnection: 'Connection problem: check your internet connection and retry.',
+  errMoveGameEnded: 'Game has already finished.',
+  errMoveServer: 'Server error while saving the move.',
+  errMoveSync: 'Synchronization error: board state was already updated.',
   errRematchFailed: 'Unable to start rematch right now{reason}. Please try again.',
 };
 
@@ -1008,7 +1026,13 @@ const ES: UiDictionary = {
     'El dominio "{host}" no está autorizado en Firebase Console → Authentication → Authorized domains.',
   errGoogleAuthDisabled: 'El acceso con Google no está habilitado en Firebase Console.',
   errGoogleLoginFailed: 'Error al iniciar sesión con Google{code}. Inténtalo de nuevo.',
-  errMoveFailed: 'No se pudo completar la jugada: revisa tu conexión o el reloj.',
+  errMoveFailed: 'Error al enviar la jugada. Inténtalo de nuevo.',
+  errMoveIllegal: 'Jugada ilegal.',
+  errMoveTimeout: 'El tiempo se agotó antes de registrar la jugada.',
+  errMoveConnection: 'Problema de conexión: revisa tu red e inténtalo de nuevo.',
+  errMoveGameEnded: 'La partida ya ha terminado.',
+  errMoveServer: 'Error del servidor al guardar la jugada.',
+  errMoveSync: 'Error de sincronización: el tablero ya se actualizó.',
   errRematchFailed: 'No se puede iniciar la revancha ahora{reason}. Inténtalo de nuevo.',
 };
 
@@ -1248,7 +1272,13 @@ const FR: UiDictionary = {
     'Domaine "{host}" non autorisé dans Firebase Console → Authentication → Authorized domains.',
   errGoogleAuthDisabled: 'Connexion Google désactivée dans Firebase Console.',
   errGoogleLoginFailed: 'Échec de connexion Google{code}. Réessayez.',
-  errMoveFailed: 'Impossible de valider le coup : vérifiez connexion ou pendule.',
+  errMoveFailed: 'Erreur lors de l’envoi du coup. Réessayez.',
+  errMoveIllegal: 'Coup illégal.',
+  errMoveTimeout: 'Temps écoulé avant l’enregistrement du coup.',
+  errMoveConnection: 'Problème de connexion : vérifiez votre réseau et réessayez.',
+  errMoveGameEnded: 'La partie est déjà terminée.',
+  errMoveServer: 'Erreur du serveur lors de l’enregistrement du coup.',
+  errMoveSync: 'Erreur de synchronisation : l’échiquier a déjà été mis à jour.',
   errRematchFailed: 'Impossible de lancer la revanche pour l’instant{reason}. Réessayez.',
 };
 
@@ -1487,7 +1517,13 @@ const DE: UiDictionary = {
     'Domain "{host}" nicht in Firebase autorisiert (Authorized domains).',
   errGoogleAuthDisabled: 'Google-Anmeldung in Firebase nicht aktiviert.',
   errGoogleLoginFailed: 'Google-Anmeldung fehlgeschlagen{code}. Erneut versuchen.',
-  errMoveFailed: 'Zug konnte nicht gesendet werden: Verbindung oder Uhr prüfen.',
+  errMoveFailed: 'Fehler beim Senden des Zugs. Bitte erneut versuchen.',
+  errMoveIllegal: 'Ungültiger Zug.',
+  errMoveTimeout: 'Zeit abgelaufen, bevor der Zug gespeichert wurde.',
+  errMoveConnection: 'Verbindungsproblem: Netzwerk prüfen und erneut versuchen.',
+  errMoveGameEnded: 'Partie ist bereits beendet.',
+  errMoveServer: 'Serverfehler beim Speichern des Zugs.',
+  errMoveSync: 'Synchronisierungsfehler: Brettstatus wurde bereits aktualisiert.',
   errRematchFailed: 'Revanche derzeit nicht möglich{reason}. Bitte erneut versuchen.',
 };
 
@@ -1723,7 +1759,13 @@ const PT: UiDictionary = {
   errUnauthorizedDomain: 'Domínio "{host}" não autorizado no Firebase.',
   errGoogleAuthDisabled: 'Login com Google desativado no Firebase Console.',
   errGoogleLoginFailed: 'Falha no login Google{code}. Tente novamente.',
-  errMoveFailed: 'Não foi possível concluir o lance: verifique conexão ou relógio.',
+  errMoveFailed: 'Erro ao enviar o lance. Tente novamente.',
+  errMoveIllegal: 'Lance ilegal.',
+  errMoveTimeout: 'Tempo esgotado antes de registrar o lance.',
+  errMoveConnection: 'Problema de conexão: verifique sua rede e tente novamente.',
+  errMoveGameEnded: 'A partida já terminou.',
+  errMoveServer: 'Erro no servidor ao salvar o lance.',
+  errMoveSync: 'Erro de sincronização: o tabuleiro já foi atualizado.',
   errRematchFailed: 'Não foi possível iniciar a revanche agora{reason}. Tente novamente.',
 };
 
@@ -1939,6 +1981,13 @@ const RU: UiDictionary = {
   coachShowVariationAsk: 'показать вариант',
   coachNextDecisiveChip: 'Следующий ключевой момент',
   coachStrengthsWeaknessesChip: 'Сильные и слабые стороны',
+  errMoveFailed: 'Не удалось отправить ход. Попробуйте ещё раз.',
+  errMoveIllegal: 'Невозможный ход.',
+  errMoveTimeout: 'Время истекло до сохранения хода.',
+  errMoveConnection: 'Проблема с подключением: проверьте сеть.',
+  errMoveGameEnded: 'Партия уже завершена.',
+  errMoveServer: 'Ошибка сервера при сохранении хода.',
+  errMoveSync: 'Ошибка синхронизации: позиция уже обновлена.',
 };
 
 const ZH: UiDictionary = {
@@ -2152,6 +2201,13 @@ const ZH: UiDictionary = {
   coachShowVariationAsk: '查看变例',
   coachNextDecisiveChip: '下一个关键时刻',
   coachStrengthsWeaknessesChip: '优势与弱点',
+  errMoveFailed: '提交着法失败，请重试。',
+  errMoveIllegal: '非法着法。',
+  errMoveTimeout: '时间耗尽，着法未能及时记录。',
+  errMoveConnection: '网络连接异常，请检查网络后重试。',
+  errMoveGameEnded: '对局已结束。',
+  errMoveServer: '保存着法时发生服务器错误。',
+  errMoveSync: '同步错误：棋盘状态已被更新。',
 };
 
 const JA: UiDictionary = {
@@ -2366,6 +2422,13 @@ const JA: UiDictionary = {
   coachShowVariationAsk: '変化を見る',
   coachNextDecisiveChip: '次の重要局面',
   coachStrengthsWeaknessesChip: '強みと弱点',
+  errMoveFailed: '手の送信に失敗しました。もう一度お試しください。',
+  errMoveIllegal: '反則手です。',
+  errMoveTimeout: '手が記録される前に時間切れになりました。',
+  errMoveConnection: '接続エラー：ネットワークを確認して再試行してください。',
+  errMoveGameEnded: '対局はすでに終了しています。',
+  errMoveServer: '手の保存中にサーバーエラーが発生しました。',
+  errMoveSync: '同期エラー：盤面がすでに更新されています。',
 };
 
 const KO: UiDictionary = {
@@ -2580,6 +2643,13 @@ const KO: UiDictionary = {
   coachShowVariationAsk: '변형 보기',
   coachNextDecisiveChip: '다음 결정적 순간',
   coachStrengthsWeaknessesChip: '강점과 약점',
+  errMoveFailed: '수 전송 중 오류가 발생했습니다. 다시 시도하세요.',
+  errMoveIllegal: '잘못된 수입니다.',
+  errMoveTimeout: '수가 기록되기 전에 시간이 초과되었습니다.',
+  errMoveConnection: '연결 문제: 네트워크를 확인한 후 다시 시도하세요.',
+  errMoveGameEnded: '대국이 이미 종료되었습니다.',
+  errMoveServer: '수 저장 중 서버 오류가 발생했습니다.',
+  errMoveSync: '동기화 오류: 보드 상태가 이미 업데이트되었습니다.',
 };
 
 const AR: UiDictionary = {
@@ -2794,6 +2864,13 @@ const AR: UiDictionary = {
   coachShowVariationAsk: 'عرض التفريع',
   coachNextDecisiveChip: 'اللحظة الحاسمة التالية',
   coachStrengthsWeaknessesChip: 'نقاط القوة والضعف',
+  errMoveFailed: 'حدث خطأ أثناء إرسال النقلة. حاول مرة أخرى.',
+  errMoveIllegal: 'نقلة غير قانونية.',
+  errMoveTimeout: 'انتهى الوقت قبل تسجيل النقلة.',
+  errMoveConnection: 'مشكلة في الاتصال: تحقق من الشبكة وحاول مرة أخرى.',
+  errMoveGameEnded: 'انتهت المباراة بالفعل.',
+  errMoveServer: 'خطأ في الخادم أثناء حفظ النقلة.',
+  errMoveSync: 'خطأ في المزامنة: تم تحديث الرقعة بالفعل.',
 };
 
 const DICTIONARIES: Record<SupportedUiLang, UiDictionary> = {

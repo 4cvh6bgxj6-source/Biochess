@@ -5,12 +5,15 @@ import { Chess } from 'chess.js';
 import type { PieceSymbol, Square } from 'chess.js';
 import { motion } from 'motion/react';
 import { getBoardTheme, type BoardThemeId, type PieceSetId } from '@/lib/board-themes';
+import { findCheckmatedKingSquare } from '@/lib/chess-bot';
 import type { GameMove, MoveQuality, PieceColor } from '@/lib/types';
 import { normalizeUiLang, type SupportedUiLang } from '@/lib/i18n';
 import { soundFX } from '@/lib/sound';
 import { useBoardStyle } from './BoardThemeContext';
 import { ChessPiece } from './ChessPiece';
 import { MoveQualityBadge } from './MoveQualityBadge';
+
+const animatedCheckmateGames = new Set<string>();
 
 const PROMO_TEXT: Record<
   SupportedUiLang,
@@ -67,6 +70,7 @@ interface ChessBoardProps {
   premoves?: PremoveItem[];
   onPremovesChange?: (premoves: PremoveItem[]) => void;
   lastMove?: { from: string; to: string; quality?: MoveQuality } | null;
+  confirmedCheckmate?: { gameId: string; loserColor: PieceColor } | null;
   arrowMode?: boolean;
   arrows?: BoardArrow[];
   highlights?: BoardHighlight[];
@@ -559,6 +563,7 @@ export function ChessBoard({
   onMove,
   boardThemeId: boardThemeOverride,
   pieceSetId: pieceSetOverride,
+  confirmedCheckmate = null,
   lang,
 }: ChessBoardProps) {
   const promoText = PROMO_TEXT[normalizeUiLang(lang)];
@@ -1341,6 +1346,13 @@ export function ChessBoard({
           })}
       </div>
 
+      {/* Chess.com-style Server-Confirmed Checkmate King Badge */}
+      <CheckmateKingBadge
+        fen={fen}
+        orientation={orientation}
+        confirmedCheckmate={confirmedCheckmate}
+      />
+
       {/* Unified Floating Dragged Piece (Desktop Mouse + Mobile Touch) */}
       {pointerDrag?.active && (
         <div
@@ -1444,6 +1456,115 @@ export function ChessBoard({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function CheckmateKingBadge({
+  fen,
+  orientation,
+  confirmedCheckmate,
+}: {
+  fen: string;
+  orientation: PieceColor;
+  confirmedCheckmate?: { gameId: string; loserColor: PieceColor } | null;
+}) {
+  const matedKingSquare = useMemo(() => {
+    if (!confirmedCheckmate) return null;
+    const found = findCheckmatedKingSquare(fen, confirmedCheckmate.loserColor);
+    return found ? found.square : null;
+  }, [fen, confirmedCheckmate]);
+
+  const [settledIds, setSettledIds] = useState<Set<string>>(
+    () => new Set(animatedCheckmateGames)
+  );
+
+  useEffect(() => {
+    if (!confirmedCheckmate || !matedKingSquare) return;
+    const gId = confirmedCheckmate.gameId;
+    if (animatedCheckmateGames.has(gId)) return;
+    const timer = setTimeout(() => {
+      animatedCheckmateGames.add(gId);
+      setSettledIds((prev) => {
+        if (prev.has(gId)) return prev;
+        const next = new Set(prev);
+        next.add(gId);
+        return next;
+      });
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [confirmedCheckmate, matedKingSquare]);
+
+  if (!confirmedCheckmate || !matedKingSquare) return null;
+
+  const { row, col } = squareToGridCoords(matedKingSquare, orientation);
+  const shouldPlayEntrance = !settledIds.has(confirmedCheckmate.gameId);
+
+  return (
+    <div
+      style={{
+        transform: `translate(${col * 100}%, ${row * 100}%)`,
+      }}
+      className="absolute top-0 left-0 w-[12.5%] h-[12.5%] pointer-events-none z-20"
+      aria-hidden="true"
+    >
+      {/* Subtle one-time pulse halo behind the corner badge */}
+      {shouldPlayEntrance && (
+        <motion.span
+          key={`mate-pulse-${confirmedCheckmate.gameId}`}
+          initial={{ scale: 0.55, opacity: 0.85 }}
+          animate={{ scale: 1.75, opacity: 0 }}
+          transition={{ duration: 0.58, ease: [0.22, 1, 0.36, 1] }}
+          className="absolute top-[2%] right-[2%] w-[42%] h-[42%] rounded-full bg-red-500/60"
+        />
+      )}
+
+      {/* Chess.com-style crimson badge with tilted white king silhouette */}
+      <motion.div
+        key={`mate-badge-${confirmedCheckmate.gameId}`}
+        initial={
+          shouldPlayEntrance
+            ? { scale: 0, rotate: -28, opacity: 0 }
+            : false
+        }
+        animate={{
+          scale: shouldPlayEntrance ? [0, 1.24, 0.94, 1] : 1,
+          rotate: shouldPlayEntrance ? [-28, 10, -4, 0] : 0,
+          opacity: 1,
+        }}
+        transition={{
+          duration: 0.44,
+          ease: [0.22, 1, 0.36, 1],
+        }}
+        className="absolute top-[2%] right-[2%] w-[42%] h-[42%] drop-shadow-[0_3px_6px_rgba(0,0,0,0.55)]"
+      >
+        <svg viewBox="0 0 40 40" className="w-full h-full">
+          <defs>
+            <linearGradient id="mateBadgeGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#F04438" />
+              <stop offset="100%" stopColor="#B91C1C" />
+            </linearGradient>
+          </defs>
+          <circle
+            cx="20"
+            cy="20"
+            r="17.5"
+            fill="url(#mateBadgeGrad)"
+            stroke="#FFFFFF"
+            strokeWidth="2.6"
+          />
+          {/* Clean tilted king emblem (Chess.com checkmate motif) */}
+          <g transform="translate(20 20) rotate(28)">
+            <rect x="-1.5" y="-12.2" width="3" height="6.2" rx="0.9" fill="#FFFFFF" />
+            <rect x="-3.4" y="-10.3" width="6.8" height="2.6" rx="0.9" fill="#FFFFFF" />
+            <path
+              d="M -6.2 4.6 C -8.2 -1.2 -5.8 -6.4 0 -6.4 C 5.8 -6.4 8.2 -1.2 6.2 4.6 Z"
+              fill="#FFFFFF"
+            />
+            <rect x="-7.4" y="5.6" width="14.8" height="3.2" rx="1.4" fill="#FFFFFF" />
+          </g>
+        </svg>
+      </motion.div>
     </div>
   );
 }

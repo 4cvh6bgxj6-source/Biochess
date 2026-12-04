@@ -2,6 +2,7 @@ import { Chess } from 'chess.js';
 import type { Move, PieceSymbol } from 'chess.js';
 import type { BotId, GameMove, MoveQuality, PieceColor } from './types';
 import {
+  isBookPositionMove,
   pickBookMoveSan,
   searchBestMoves,
   searchPositionWithPv,
@@ -321,7 +322,7 @@ export function detectGenuineSacrifice(
 ): boolean {
   try {
     const chess = new Chess(fenBefore);
-    if (chess.moveNumber() < 4) return false;
+    if (chess.moveNumber() < 3) return false;
 
     const perspective = chess.turn();
     const oppColor: PieceColor = perspective === 'w' ? 'b' : 'w';
@@ -356,12 +357,12 @@ export function detectGenuineSacrifice(
 
     const boardAfter = chess.board();
 
-    // 1) Direct sacrifice on destination square `to`
+    // 1) Direct sacrifice on destination square `to` (includes minor-piece & Rook-for-minor exchange sacrifices)
     const toLegalAttackers = legalCapsByTarget.get(to);
     if (toLegalAttackers) {
       const { r, c } = algebraicToRC(to);
       const seeOnTo = computeSeeGainOnSquare(boardAfter, r, c, oppColor, toLegalAttackers);
-      if (capturedVal - seeOnTo <= -180) {
+      if (capturedVal - seeOnTo <= -160) {
         return true;
       }
     }
@@ -375,7 +376,7 @@ export function detectGenuineSacrifice(
         continue;
       }
       const seeAfter = computeSeeGainOnSquare(boardAfter, r, c, oppColor, legalFroms);
-      if (capturedVal - seeAfter > -180) continue;
+      if (capturedVal - seeAfter > -160) continue;
 
       const seeBefore = computeSeeGainOnSquare(boardBefore, r, c, oppColor);
       // Either this move newly exposed the piece, or deliberately left a Rook/Queen en prise for tactical compensation
@@ -391,11 +392,21 @@ export function detectGenuineSacrifice(
 }
 
 export const UNIFIED_EVAL_CONFIG: SearchConfig = {
-  maxDepth: 3,
+  maxDepth: 4,
   budgetMs: 350,
   quiescencePlies: 4,
   deterministic: true,
-  maxNodes: 150000,
+  maxNodes: 95000,
+};
+
+// Searching fenAfter at depth D - 1 (3 plies) matches the exact 4-ply leaf horizon
+// of searching fenBefore at depth D (4 plies), avoiding odd/even parity & tempo artifacts.
+export const UNIFIED_AFTER_EVAL_CONFIG: SearchConfig = {
+  maxDepth: 3,
+  budgetMs: 250,
+  quiescencePlies: 4,
+  deterministic: true,
+  maxNodes: 55000,
 };
 
 export type UnifiedMoveClass =
@@ -438,6 +449,11 @@ export interface UnifiedClassifyOutput {
   bestPromo?: 'n' | 'b' | 'r' | 'q';
   mateBefore?: number;
   mateAfter?: number;
+}
+
+function expectedWinPct(cp: number): number {
+  const clamped = Math.max(-2000, Math.min(2000, cp));
+  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
 }
 
 export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassifyOutput {
@@ -492,6 +508,23 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
   const mateBeforeForMover = beforeEval?.mateIn ? beforeEval.mateIn * moverSign : undefined;
   const mateAfterForMover = afterEval?.mateIn ? afterEval.mateIn * moverSign : undefined;
 
+  const wpBefore =
+    mateBeforeForMover !== undefined
+      ? mateBeforeForMover > 0
+        ? 100
+        : 0
+      : expectedWinPct(evalBeforeMoverCp);
+  const wpAfter = isTerminalMate
+    ? 100
+    : isTerminalDraw
+      ? 50
+      : mateAfterForMover !== undefined
+        ? mateAfterForMover > 0
+          ? 100
+          : 0
+        : expectedWinPct(evalAfterMoverCp);
+  const wpLoss = isTerminalMate || playedWasBest ? 0 : Math.max(0, wpBefore - wpAfter);
+
   const makeResult = (classification: UnifiedMoveClass, finalCpLoss = cpLoss): UnifiedClassifyOutput => ({
     classification,
     cpLoss: Number.isFinite(finalCpLoss) ? Math.max(0, Math.round(finalCpLoss)) : 0,
@@ -513,50 +546,35 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     return makeResult('good', 0);
   }
 
-  const losingAlreadyToForcedMate =
-    mateBeforeForMover !== undefined && mateBeforeForMover < 0 && playedWasBest;
+  // Opening Book (B): check genuine ECO theory BEFORE inaccuracy/mistake thresholds
+  const isTheoryBook = !isTerminalDraw && isBookPositionMove(fenBefore, san);
+  if (
+    isTheoryBook &&
+    cpLoss <= 140 &&
+    (mateAfterForMover === undefined || mateAfterForMover >= 0)
+  ) {
+    return makeResult('book', 0);
+  }
+
+  const isGenuineSac =
+    !isTerminalDraw &&
+    plyIndex >= 4 &&
+    cpLoss <= 380 &&
+    detectGenuineSacrifice(fenBefore, from, to, promotion);
 
   if (
-    !losingAlreadyToForcedMate &&
-    !playedWasBest &&
-    ((mateAfterForMover !== undefined && mateAfterForMover < 0) ||
-      (mateBeforeForMover !== undefined &&
-        mateBeforeForMover > 0 &&
-        (mateAfterForMover === undefined || mateAfterForMover <= 0) &&
-        evalAfterMoverCp < 250) ||
-      (mateBeforeForMover === undefined && cpLoss >= 250) ||
-      (evalBeforeMoverCp >= 300 && evalAfterMoverCp < 50 && cpLoss >= 220))
+    plyIndex < 8 &&
+    !isGenuineSac &&
+    cpLoss <= 45 &&
+    wpLoss <= 5 &&
+    Math.abs(evalBeforeWhiteCp) < 160 &&
+    (mateAfterForMover === undefined || mateAfterForMover >= 0)
   ) {
-    return makeResult('blunder');
+    return makeResult('book', 0);
   }
 
-  if (
-    !playedWasBest &&
-    mateBeforeForMover !== undefined &&
-    mateBeforeForMover > 0 &&
-    (mateAfterForMover === undefined || mateAfterForMover <= 0)
-  ) {
-    return makeResult('mistake');
-  }
-
-  if (plyIndex < 8 && cpLoss <= 35 && Math.abs(evalBeforeWhiteCp) < 160) {
-    return makeResult('book');
-  }
-
-  if (cpLoss >= 100) {
-    return makeResult('mistake');
-  }
-
-  if (cpLoss >= 45) {
-    return makeResult('inaccuracy');
-  }
-
-  // Brilliant (!!): genuine SEE sacrifice + full-window depth-4 soundness & alternative gap verification
-  if (
-    cpLoss <= 25 &&
-    (evalAfterMoverCp >= 60 || (mateAfterForMover !== undefined && mateAfterForMover > 0)) &&
-    detectGenuineSacrifice(fenBefore, from, to, promotion)
-  ) {
+  // Brilliant (!!): verify genuine SEE sacrifices with deeper search BEFORE shallow cpLoss rejects them
+  if (isGenuineSac) {
     const deepAfter = searchPositionWithPv(
       fenAfter,
       {
@@ -564,7 +582,7 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
         budgetMs: 400,
         quiescencePlies: 5,
         deterministic: true,
-        maxNodes: 220000,
+        maxNodes: 140000,
       },
       1
     );
@@ -575,7 +593,7 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
         budgetMs: 400,
         quiescencePlies: 5,
         deterministic: true,
-        maxNodes: 220000,
+        maxNodes: 140000,
         excludeMove: { from, to, promo: targetPromo },
       },
       1
@@ -586,24 +604,68 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
       const vSecond = deepSecond.scoreCpWhite * moverSign;
       const vMateForMover = deepAfter.mateIn ? deepAfter.mateIn * moverSign : undefined;
       const vCpLoss = playedWasBest ? 0 : Math.max(0, Math.round(vSecond - vPlayed));
+      const wpSecondDeep = expectedWinPct(vSecond);
+      const wpPlayedDeep =
+        vMateForMover !== undefined && vMateForMover > 0 ? 100 : expectedWinPct(vPlayed);
+      const wpDeepLoss = Math.max(0, wpSecondDeep - wpPlayedDeep);
 
-      if (vPlayed <= -20000 || (!playedWasBest && vCpLoss >= 250)) {
+      if (vPlayed <= -20000 || (!playedWasBest && vCpLoss >= 200 && wpDeepLoss >= 20)) {
         return makeResult('blunder', Math.max(cpLoss, vCpLoss));
       }
-      if (!playedWasBest && vCpLoss >= 100) {
-        return makeResult('mistake', Math.max(cpLoss, vCpLoss));
-      }
       if (
-        (vPlayed >= 80 || (vMateForMover !== undefined && vMateForMover > 0)) &&
-        vSecond < 750 &&
-        vPlayed - vSecond >= 85
+        (vMateForMover !== undefined && vMateForMover > 0) ||
+        (vPlayed >= -25 &&
+          vSecond < 750 &&
+          (vPlayed - vSecond >= 15 || (vPlayed >= 50 && vSecond - vPlayed <= 20)))
       ) {
         return makeResult('brilliant', 0);
+      }
+      if (!playedWasBest && ((vCpLoss >= 110 && wpDeepLoss >= 10) || vCpLoss >= 180)) {
+        return makeResult('mistake', Math.max(cpLoss, vCpLoss));
+      }
+      if (!playedWasBest && ((vCpLoss >= 50 && wpDeepLoss >= 5) || vCpLoss >= 85)) {
+        return makeResult('inaccuracy', Math.max(cpLoss, vCpLoss));
       }
     }
   }
 
-  // Great (!): strictly best/near-best move that is NOT an obvious recapture/free capture and beats alternatives by >= 95cp
+  const losingAlreadyToForcedMate =
+    mateBeforeForMover !== undefined && mateBeforeForMover < 0 && playedWasBest;
+
+  if (
+    !losingAlreadyToForcedMate &&
+    !playedWasBest &&
+    ((mateAfterForMover !== undefined &&
+      mateAfterForMover < 0 &&
+      (mateBeforeForMover === undefined || mateBeforeForMover >= 0)) ||
+      (mateBeforeForMover !== undefined &&
+        mateBeforeForMover > 0 &&
+        (mateAfterForMover === undefined || mateAfterForMover <= 0) &&
+        evalAfterMoverCp < 200) ||
+      (cpLoss >= 200 && wpLoss >= 20) ||
+      (cpLoss >= 350 && wpLoss >= 12))
+  ) {
+    return makeResult('blunder');
+  }
+
+  if (
+    !playedWasBest &&
+    mateBeforeForMover !== undefined &&
+    mateBeforeForMover > 0 &&
+    (mateAfterForMover === undefined || mateAfterForMover <= 0)
+  ) {
+    return makeResult(evalAfterMoverCp < 350 ? 'missed_win' : 'mistake');
+  }
+
+  if ((cpLoss >= 110 && wpLoss >= 10) || cpLoss >= 180) {
+    return makeResult('mistake');
+  }
+
+  if ((cpLoss >= 50 && wpLoss >= 5) || cpLoss >= 85) {
+    return makeResult('inaccuracy');
+  }
+
+  // Great (!): strictly best/near-best move that is NOT an obvious recapture/free capture and beats alternatives clearly
   const isCapture = Boolean(captured);
   const givesCheck = san.includes('+') || san.includes('#');
   const isImmediateRecapture = Boolean(
@@ -628,9 +690,10 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
   }
 
   if (
-    cpLoss <= 10 &&
-    plyIndex >= 8 &&
-    evalAfterMoverCp >= -60 &&
+    !isTerminalDraw &&
+    cpLoss <= 15 &&
+    plyIndex >= 6 &&
+    evalAfterMoverCp >= -50 &&
     Math.abs(evalBeforeMoverCp) < 750 &&
     !isImmediateRecapture &&
     !isObviousFreeCapture
@@ -648,9 +711,16 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
 
     if (secondRes) {
       const secondMoverCp = secondRes.scoreCpWhite * moverSign;
-      const conservativePlayedCp = Math.min(evalBeforeMoverCp, evalAfterMoverCp);
+      const conservativePlayedCp = playedWasBest
+        ? evalBeforeMoverCp
+        : Math.min(evalBeforeMoverCp, evalAfterMoverCp);
       const gap = conservativePlayedCp - secondMoverCp;
-      if (gap >= 95 && secondMoverCp < 750) {
+      const wpGap = expectedWinPct(conservativePlayedCp) - expectedWinPct(secondMoverCp);
+      const findsOnlyMate =
+        mateAfterForMover !== undefined &&
+        mateAfterForMover > 0 &&
+        (!secondRes.mateIn || secondRes.mateIn * moverSign <= 0);
+      if (findsOnlyMate || (gap >= 120 && wpGap >= 12 && secondMoverCp < 650)) {
         return makeResult('great');
       }
     }
@@ -667,84 +737,85 @@ export function evaluatePlayedMove(
   lastMove?: { to: string; captured?: string },
   plyIndex = 8
 ): { quality: MoveQuality; cpLoss: number } {
-  let chess: Chess;
   try {
-    chess = new Chess(fenBefore);
+    const chess = new Chess(fenBefore);
+    const legalMoves = chess.moves({ verbose: true });
+    if (legalMoves.length === 0 || legalMoves.length === 1) {
+      return { quality: 'good', cpLoss: 0 };
+    }
+
+    const targetPromo = promotion || 'q';
+    const playedMoveObj = legalMoves.find(
+      (m) => m.from === from && m.to === to && (!m.promotion || m.promotion === targetPromo)
+    );
+    if (!playedMoveObj) {
+      return { quality: 'good', cpLoss: 0 };
+    }
+
+    const movingColor = chess.turn();
+    chess.move(playedMoveObj);
+    const fenAfter = chess.fen();
+    const isTerminalMate = chess.isCheckmate();
+    const isTerminalDraw = chess.isDraw();
+
+    if (isTerminalMate) {
+      return { quality: 'great', cpLoss: 0 };
+    }
+
+    const beforeConfig: SearchConfig = isTerminalDraw
+      ? { ...UNIFIED_EVAL_CONFIG, maxDepth: 4, budgetMs: 100 }
+      : UNIFIED_EVAL_CONFIG;
+    const beforeEval = searchPositionWithPv(fenBefore, beforeConfig, 1);
+    if (!beforeEval) {
+      return { quality: 'good', cpLoss: 0 };
+    }
+
+    const playedWasBest =
+      beforeEval.bestFrom === from &&
+      beforeEval.bestTo === to &&
+      (!beforeEval.bestPromo || beforeEval.bestPromo === targetPromo);
+
+    const afterEval: EnginePvResult | null = isTerminalDraw
+      ? {
+          scoreCpWhite: 0,
+          bestFrom: from,
+          bestTo: to,
+          pv: [],
+          reachedDepth: beforeConfig.maxDepth,
+        }
+      : playedWasBest
+        ? beforeEval
+        : searchPositionWithPv(fenAfter, UNIFIED_AFTER_EVAL_CONFIG, 1);
+
+    const res = classifyMoveUnified({
+      fenBefore,
+      fenAfter,
+      from,
+      to,
+      promotion,
+      captured: playedMoveObj.captured,
+      san: playedMoveObj.san,
+      color: movingColor,
+      plyIndex,
+      legalMovesCount: legalMoves.length,
+      lastMove,
+      beforeEval,
+      afterEval,
+      isTerminalMate,
+      isTerminalDraw,
+    });
+
+    const quality: MoveQuality =
+      res.classification === 'inaccuracy'
+        ? 'neutral'
+        : res.classification === 'missed_win'
+          ? 'mistake'
+          : res.classification;
+
+    return { quality, cpLoss: res.cpLoss };
   } catch {
     return { quality: 'good', cpLoss: 0 };
   }
-
-  const legalMoves = chess.moves({ verbose: true });
-  if (legalMoves.length === 0 || legalMoves.length === 1) {
-    return { quality: 'good', cpLoss: 0 };
-  }
-
-  const targetPromo = promotion || 'q';
-  const playedMoveObj = legalMoves.find(
-    (m) => m.from === from && m.to === to && (!m.promotion || m.promotion === targetPromo)
-  );
-  if (!playedMoveObj) {
-    return { quality: 'good', cpLoss: 0 };
-  }
-
-  const movingColor = chess.turn();
-  chess.move(playedMoveObj);
-  const fenAfter = chess.fen();
-  const isTerminalMate = chess.isCheckmate();
-  const isTerminalDraw = chess.isDraw();
-
-  if (isTerminalMate) {
-    return { quality: 'great', cpLoss: 0 };
-  }
-
-  const beforeEval = searchPositionWithPv(fenBefore, UNIFIED_EVAL_CONFIG, 1);
-  if (!beforeEval) {
-    return { quality: 'good', cpLoss: 0 };
-  }
-
-  const playedWasBest =
-    beforeEval.bestFrom === from &&
-    beforeEval.bestTo === to &&
-    (!beforeEval.bestPromo || beforeEval.bestPromo === targetPromo);
-
-  const afterEval: EnginePvResult | null = isTerminalDraw
-    ? {
-        scoreCpWhite: 0,
-        bestFrom: from,
-        bestTo: to,
-        pv: [],
-        reachedDepth: UNIFIED_EVAL_CONFIG.maxDepth,
-      }
-    : playedWasBest
-      ? beforeEval
-      : searchPositionWithPv(fenAfter, UNIFIED_EVAL_CONFIG, 1);
-
-  const res = classifyMoveUnified({
-    fenBefore,
-    fenAfter,
-    from,
-    to,
-    promotion,
-    captured: playedMoveObj.captured,
-    san: playedMoveObj.san,
-    color: movingColor,
-    plyIndex,
-    legalMovesCount: legalMoves.length,
-    lastMove,
-    beforeEval,
-    afterEval,
-    isTerminalMate,
-    isTerminalDraw,
-  });
-
-  const quality: MoveQuality =
-    res.classification === 'inaccuracy'
-      ? 'neutral'
-      : res.classification === 'missed_win'
-        ? 'mistake'
-        : res.classification;
-
-  return { quality, cpLoss: res.cpLoss };
 }
 
 const BOT_SEARCH_PROFILES: Record<Exclude<BotId, 'dummy'>, SearchConfig> = {
@@ -993,4 +1064,35 @@ export function getBotChatReply(
   const chess = new Chess(fen);
   const matBalance = getMaterialBalance(chess, botColor);
   return getLocalizedBotChatReply(botId, playerText, matBalance, botColor, movesCount, lang);
+}
+
+const BOARD_FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+
+export function findCheckmatedKingSquare(
+  fen: string,
+  expectedLoserColor?: PieceColor
+): { square: string; loserColor: PieceColor } | null {
+  try {
+    const chess = new Chess(fen);
+    if (!chess.isCheckmate()) return null;
+    const loserColor = chess.turn();
+    if (expectedLoserColor && loserColor !== expectedLoserColor) {
+      return null;
+    }
+    const board = chess.board();
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const piece = board[r][c];
+        if (piece && piece.type === 'k' && piece.color === loserColor) {
+          return {
+            square: `${BOARD_FILES[c]}${8 - r}`,
+            loserColor,
+          };
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }

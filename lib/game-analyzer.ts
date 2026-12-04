@@ -2,7 +2,7 @@ import { Chess } from 'chess.js';
 import type { Move, PieceSymbol } from 'chess.js';
 import type { GameState, PieceColor, SavedGameReview } from './types';
 import { searchPositionWithPv, type EnginePvResult } from './fast-chess-engine';
-import { classifyMoveUnified, UNIFIED_EVAL_CONFIG } from './chess-bot';
+import { classifyMoveUnified, UNIFIED_AFTER_EVAL_CONFIG, UNIFIED_EVAL_CONFIG } from './chess-bot';
 import { normalizeUiLang, type SupportedUiLang } from './i18n';
 
 export type CoachMoveClass =
@@ -1221,11 +1221,19 @@ export async function analyzeFullGameWithEngine(
 ): Promise<FullGameAnalysis> {
   const total = parsed.rawMoves.length;
   const evalCache = new Map<string, ReturnType<typeof searchPositionWithPv>>();
+  const afterEvalCache = new Map<string, ReturnType<typeof searchPositionWithPv>>();
 
   const getEval = (fen: string) => {
     if (evalCache.has(fen)) return evalCache.get(fen)!;
     const res = searchPositionWithPv(fen, UNIFIED_EVAL_CONFIG, 1);
     evalCache.set(fen, res);
+    return res;
+  };
+
+  const getAfterEval = (fen: string) => {
+    if (afterEvalCache.has(fen)) return afterEvalCache.get(fen)!;
+    const res = searchPositionWithPv(fen, UNIFIED_AFTER_EVAL_CONFIG, 1);
+    afterEvalCache.set(fen, res);
     return res;
   };
 
@@ -1282,7 +1290,7 @@ export async function analyzeFullGameWithEngine(
           }
         : playedWasBest
           ? beforeEval
-          : getEval(raw.fenAfter);
+          : getAfterEval(raw.fenAfter);
 
     const prevRaw = i > 0 ? parsed.rawMoves[i - 1] : undefined;
     const unified = classifyMoveUnified({

@@ -45,6 +45,7 @@ interface GameWorkspaceProps {
   whiteTimeMs: number;
   blackTimeMs: number;
   isBoardSynced?: boolean;
+  confirmedCheckmate?: { gameId: string; loserColor: PieceColor } | null;
   muted: boolean;
   onToggleMute: () => void;
   onMove: (from: string, to: string, promotion?: 'q' | 'r' | 'b' | 'n') => void;
@@ -102,6 +103,7 @@ export function GameWorkspace({
   whiteTimeMs,
   blackTimeMs,
   isBoardSynced = true,
+  confirmedCheckmate = null,
   muted,
   onToggleMute,
   onMove,
@@ -443,6 +445,7 @@ export function GameWorkspace({
               premoves={premoves}
               onPremovesChange={setPremoves}
               lastMove={lastMoveHighlight}
+              confirmedCheckmate={confirmedCheckmate}
               arrowMode={arrowMode}
               arrows={arrows}
               highlights={highlights}
