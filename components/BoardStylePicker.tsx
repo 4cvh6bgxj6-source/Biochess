@@ -14,6 +14,7 @@ import { ChessPiece } from './ChessPiece';
 interface BoardStylePickerProps {
   label?: string;
   lang?: string;
+  mobilePlacement?: 'top' | 'bottom';
 }
 
 const PREVIEW_PIECES: Array<{
@@ -36,7 +37,11 @@ const PREVIEW_PIECES: Array<{
   { row: 3, col: 3, type: 'k', color: 'w' },
 ];
 
-export function BoardStylePicker({ label, lang = 'en' }: BoardStylePickerProps) {
+export function BoardStylePicker({
+  label,
+  lang = 'en',
+  mobilePlacement = 'top',
+}: BoardStylePickerProps) {
   const {
     boardThemeId,
     pieceSetId,
@@ -102,7 +107,13 @@ export function BoardStylePicker({ label, lang = 'en' }: BoardStylePickerProps) 
       </button>
 
       {open && (
-        <div className="fixed left-2 right-2 top-[58px] mx-auto max-w-[356px] max-h-[calc(100dvh-74px)] flex flex-col sm:block sm:inset-x-auto sm:top-auto sm:mx-0 sm:max-w-none sm:max-h-none sm:absolute sm:right-0 sm:mt-1.5 sm:w-[392px] z-50 bg-[#21201D] border border-[#45433E] rounded-md shadow-2xl overflow-hidden">
+        <div
+          className={`fixed left-2 right-2 mx-auto max-w-[356px] flex flex-col md:block md:inset-x-auto md:bottom-auto md:top-auto md:mx-0 md:max-w-none md:max-h-none md:absolute md:right-0 md:mt-1.5 md:w-[392px] z-50 bg-[#21201D] border border-[#45433E] rounded-md shadow-2xl overflow-hidden ${
+            mobilePlacement === 'bottom'
+              ? 'bottom-[calc(env(safe-area-inset-bottom,0px)+106px)] top-auto max-h-[calc(100dvh-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)-124px)]'
+              : 'top-[calc(env(safe-area-inset-top,0px)+60px)] max-h-[calc(100dvh-env(safe-area-inset-top,0px)-76px)]'
+          }`}
+        >
           {/* Live 4x4 Chess.com Preview */}
           <div className="p-2.5 sm:p-3 bg-[#262421] border-b border-[#3C3A36] flex items-center gap-2.5 sm:gap-3 shrink-0">
             <div className="w-16 h-16 sm:w-24 sm:h-24 rounded overflow-hidden border border-[#3C3A36] grid grid-cols-4 grid-rows-4 shrink-0 shadow-md">

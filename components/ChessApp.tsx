@@ -1478,8 +1478,8 @@ export function ChessApp() {
     <BoardThemeProvider>
     <div className="min-h-screen flex flex-col bg-[#302E2B] text-[#F3F3F2]">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="sticky top-0 z-40 border-b border-[#3C3A36] bg-[#262421]">
-        <div className="max-w-[1160px] mx-auto px-2.5 sm:px-6 h-14 flex items-center justify-between gap-1.5 sm:gap-6 lg:gap-8">
+      <header className="sticky top-0 z-40 border-b border-[#3C3A36] bg-[#262421] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
+        <div className="max-w-[1160px] mx-auto px-3 sm:px-6 h-12 md:h-14 flex items-center justify-between gap-2 sm:gap-6 lg:gap-8">
           {/* Zone 1: BioChess Emblem + Wordmark */}
           <button
             type="button"
@@ -1560,8 +1560,8 @@ export function ChessApp() {
             </nav>
           )}
 
-          {/* Zone 3: Style selector + Language selector + 1 primary user action */}
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          {/* Zone 3 (Desktop): Style selector + Language selector + 1 primary user action */}
+          <div className="hidden md:flex items-center gap-2 shrink-0">
             <PWAInstallButton dict={dict} />
             <BoardStylePicker label={dict.navStyle} lang={activeLang} />
             <LanguagePicker
@@ -1576,7 +1576,7 @@ export function ChessApp() {
                 <button
                   type="button"
                   onClick={() => setViewMode('game')}
-                  className="px-2 sm:px-3.5 py-1 sm:py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-[11px] sm:text-xs font-bold border-b-2 border-[#5D8A32] whitespace-nowrap shrink-0"
+                  className="px-3.5 py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-xs font-bold border-b-2 border-[#5D8A32] whitespace-nowrap shrink-0"
                 >
                   {dict.backToGame}
                 </button>
@@ -1586,71 +1586,65 @@ export function ChessApp() {
                   onClick={() => void handleLogout()}
                   title={profile.username}
                   aria-label={`${profile.username} - ${dict.logoutAria}`}
-                  className="px-2 sm:px-3 py-1 sm:py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#E5E4E2] text-[11px] sm:text-xs font-bold inline-flex items-center gap-1 sm:gap-2 whitespace-nowrap shrink-0"
+                  className="px-3 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#E5E4E2] text-xs font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                 >
                   {countryCodeToFlag(profile.country) && (
-                    <span className="hidden sm:inline text-sm leading-none shrink-0" aria-hidden="true">
+                    <span className="text-sm leading-none shrink-0" aria-hidden="true">
                       {countryCodeToFlag(profile.country)}
                     </span>
                   )}
-                  <span className="max-w-[54px] sm:max-w-[110px] truncate">{profile.username}</span>
-                  <LogOut className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#9E9D9A] shrink-0" />
+                  <span className="max-w-[110px] truncate">{profile.username}</span>
+                  <LogOut className="w-3.5 h-3.5 text-[#9E9D9A] shrink-0" />
                 </button>
               )
             ) : (
-              <span className="hidden sm:inline text-xs font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
+              <span className="text-xs font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
                 {authReady ? dict.ready : dict.connecting}
               </span>
             )}
           </div>
+
+          {/* Zone 3 (Mobile): Clean top-bar status only; interactive Style/Language/Logout live in thumb-zone bottom dock */}
+          <div className="flex md:hidden items-center gap-1.5 shrink-0">
+            {profile ? (
+              activeGame && activeGame.status === 'active' && viewMode !== 'game' ? (
+                <button
+                  type="button"
+                  onClick={() => setViewMode('game')}
+                  className="px-2.5 py-1 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-[11px] font-bold border-b-2 border-[#5D8A32] whitespace-nowrap shrink-0"
+                >
+                  {dict.backToGame}
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#302E2B] border border-[#3C3A36] text-[11px] font-bold text-[#E5E4E2] whitespace-nowrap shrink-0">
+                  {countryCodeToFlag(profile.country) && (
+                    <span className="text-xs leading-none shrink-0" aria-hidden="true">
+                      {countryCodeToFlag(profile.country)}
+                    </span>
+                  )}
+                  <span className="max-w-[110px] truncate">{profile.username}</span>
+                  <span className="text-[#81B64C] font-mono-tabular">{profile.elo}</span>
+                </span>
+              )
+            ) : (
+              <>
+                <PWAInstallButton dict={dict} />
+                <span className="text-[11px] font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
+                  {authReady ? dict.ready : dict.connecting}
+                </span>
+              </>
+            )}
+          </div>
         </div>
-        {profile && (
-          <nav className="flex md:hidden items-center justify-around border-t border-[#3C3A36] bg-[#21201D] px-2 py-1.5 text-[11px] font-bold text-[#BABABA]">
-            <button
-              type="button"
-              onClick={() => navigateToLobbyTab('challenge')}
-              className={viewMode === 'lobby' && lobbyTab === 'challenge' ? 'text-white' : ''}
-            >
-              {dict.navPlay}
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateToLobbyTab('bots')}
-              className={viewMode === 'lobby' && lobbyTab === 'bots' ? 'text-white' : ''}
-            >
-              {dict.navBots}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCoachTargetGame(null);
-                setCoachTargetPgn(null);
-                setCoachSessionKey((k) => k + 1);
-                setViewMode('coach');
-              }}
-              className={viewMode === 'coach' ? 'text-[#81B64C]' : ''}
-            >
-              {dict.navCoach}
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('stats')}
-              className={viewMode === 'stats' ? 'text-[#81B64C]' : ''}
-            >
-              {dict.navStats}
-            </button>
-            <button
-              type="button"
-              onClick={() => navigateToLobbyTab('leaderboard')}
-              className={viewMode === 'lobby' && lobbyTab === 'leaderboard' ? 'text-white' : ''}
-            >
-              {dict.navLeaderboard}
-            </button>
-          </nav>
-        )}
       </header>
 
-      <main className="flex-1">
+      <main
+        className={
+          profile
+            ? 'flex-1 pb-[calc(env(safe-area-inset-bottom,0px)+108px)] md:pb-0'
+            : 'flex-1 pb-[env(safe-area-inset-bottom,0px)]'
+        }
+      >
         {!profile ? (
           <UsernameGateModal
             step={needsUsernameChoice ? 'choose_username' : 'google'}
@@ -1945,6 +1939,110 @@ export function ChessApp() {
           </motion.div>
         )}
       </main>
+
+      {/* Mobile Thumb-Zone Bottom Dock (Style, Language, Install, Logout & Primary Nav) */}
+      {profile && (
+        <div className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#262421] border-t border-[#3C3A36] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] shadow-[0_-8px_24px_rgba(0,0,0,0.45)]">
+          <div className="px-2.5 py-1.5 bg-[#21201D] border-b border-[#33302C] flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <BoardStylePicker
+                label={dict.navStyle}
+                lang={activeLang}
+                mobilePlacement="bottom"
+              />
+              <LanguagePicker
+                lang={activeLang}
+                country={activeCountry}
+                onChange={handleLocaleChange}
+                searchPlaceholder={dict.searchLanguage}
+                variant="compact"
+                mobilePlacement="bottom"
+              />
+              <PWAInstallButton dict={dict} />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title={profile.username}
+              aria-label={`${profile.username} - ${dict.logoutAria}`}
+              className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#E5E4E2] text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              {countryCodeToFlag(profile.country) && (
+                <span className="text-xs leading-none shrink-0" aria-hidden="true">
+                  {countryCodeToFlag(profile.country)}
+                </span>
+              )}
+              <span className="max-w-[78px] truncate">{profile.username}</span>
+              <LogOut className="w-3.5 h-3.5 text-[#F16562] shrink-0" />
+            </button>
+          </div>
+
+          <nav className="grid grid-cols-5 items-center px-1 py-1 text-[10px] font-bold text-[#BABABA]">
+            <button
+              type="button"
+              onClick={() => navigateToLobbyTab('challenge')}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+                viewMode === 'lobby' && lobbyTab === 'challenge'
+                  ? 'text-white bg-[#302E2B]'
+                  : 'hover:text-white'
+              }`}
+            >
+              <Swords className="w-4 h-4 text-[#81B64C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navPlay}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToLobbyTab('bots')}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+                viewMode === 'lobby' && lobbyTab === 'bots'
+                  ? 'text-white bg-[#302E2B]'
+                  : 'hover:text-white'
+              }`}
+            >
+              <Bot className="w-4 h-4 text-[#81B64C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navBots}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCoachTargetGame(null);
+                setCoachTargetPgn(null);
+                setCoachSessionKey((k) => k + 1);
+                setViewMode('coach');
+              }}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+                viewMode === 'coach' ? 'text-[#81B64C] bg-[#302E2B]' : 'hover:text-white'
+              }`}
+            >
+              <GraduationCap className="w-4 h-4 text-[#81B64C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navCoach}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('stats')}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+                viewMode === 'stats' ? 'text-[#81B64C] bg-[#302E2B]' : 'hover:text-white'
+              }`}
+            >
+              <TrendingUp className="w-4 h-4 text-[#81B64C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navStats}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToLobbyTab('leaderboard')}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+                viewMode === 'lobby' && lobbyTab === 'leaderboard'
+                  ? 'text-white bg-[#302E2B]'
+                  : 'hover:text-white'
+              }`}
+            >
+              <Trophy className="w-4 h-4 text-[#E6912C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navLeaderboard}</span>
+            </button>
+          </nav>
+        </div>
+      )}
 
       {profile && incomingChallenges.length > 0 && viewMode === 'game' && (
         <IncomingChallengeToast

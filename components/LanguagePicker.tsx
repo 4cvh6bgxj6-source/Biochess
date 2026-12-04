@@ -16,6 +16,7 @@ interface LanguagePickerProps {
   label?: string;
   searchPlaceholder?: string;
   variant?: 'full' | 'compact';
+  mobilePlacement?: 'top' | 'bottom';
 }
 
 export function LanguagePicker({
@@ -25,6 +26,7 @@ export function LanguagePicker({
   label,
   searchPlaceholder = 'Search language or country...',
   variant = 'full',
+  mobilePlacement = 'top',
 }: LanguagePickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -111,7 +113,9 @@ export function LanguagePicker({
         <div
           className={`z-50 bg-[#21201D] border border-[#45433E] rounded-md shadow-2xl overflow-hidden ${
             variant === 'compact'
-              ? 'fixed left-2 right-2 top-[58px] mx-auto max-w-[330px] sm:inset-x-auto sm:top-auto sm:mx-0 sm:max-w-none sm:absolute sm:right-0 sm:mt-1.5 sm:w-80'
+              ? mobilePlacement === 'bottom'
+                ? 'fixed left-2 right-2 bottom-[calc(env(safe-area-inset-bottom,0px)+106px)] top-auto mx-auto max-w-[330px] md:inset-x-auto md:bottom-auto md:top-auto md:mx-0 md:max-w-none md:absolute md:right-0 md:mt-1.5 md:w-80'
+                : 'fixed left-2 right-2 top-[calc(env(safe-area-inset-top,0px)+60px)] mx-auto max-w-[330px] md:inset-x-auto md:top-auto md:mx-0 md:max-w-none md:absolute md:right-0 md:mt-1.5 md:w-80'
               : 'absolute mt-1.5 left-0 right-0'
           }`}
         >
@@ -129,7 +133,7 @@ export function LanguagePicker({
             </div>
           </div>
 
-          <div className="max-h-[55dvh] sm:max-h-60 overflow-y-auto divide-y divide-[#2B2926]">
+          <div className="max-h-[48dvh] md:max-h-60 overflow-y-auto divide-y divide-[#2B2926]">
             {filtered.length === 0 ? (
               <p className="text-xs text-[#8B8987] text-center py-4 px-3">—</p>
             ) : (

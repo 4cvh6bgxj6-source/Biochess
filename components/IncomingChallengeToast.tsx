@@ -28,7 +28,7 @@ export function IncomingChallengeToast({
   return (
     <div
       role="alert"
-      className="fixed bottom-4 right-4 z-50 w-[calc(100vw-2rem)] max-w-sm bg-[#262421] border border-[#81B64C] rounded-md p-4 shadow-2xl"
+      className="fixed bottom-[calc(env(safe-area-inset-bottom,0px)+108px)] md:bottom-4 right-4 z-50 w-[calc(100vw-2rem)] max-w-sm bg-[#262421] border border-[#81B64C] rounded-md p-4 shadow-2xl"
     >
       <div className="flex items-start gap-3">
         <div className="w-9 h-9 rounded bg-[#302E2B] border border-[#3C3A36] flex items-center justify-center shrink-0 text-[#81B64C]">
