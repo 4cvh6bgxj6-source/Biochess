@@ -192,7 +192,7 @@ export function LobbyView({
   const pendingOutgoing = outgoingChallenges[0];
   const previewOpponentLabel =
     activeTab === 'bots'
-      ? `${selectedBotDef.name} (${selectedBotDef.elo})`
+      ? `${selectedBotDef.name} (${selectedBotDef.id === 'dummy' ? '?' : selectedBotDef.elo})`
       : pendingOutgoing
         ? pendingOutgoing.to
         : activeInviteUsername
@@ -287,7 +287,9 @@ export function LobbyView({
                   <ChessTitleBadge
                     elo={
                       activeTab === 'bots'
-                        ? selectedBotDef.elo
+                        ? selectedBotDef.id === 'dummy'
+                          ? null
+                          : selectedBotDef.elo
                         : matchedInviteProfile?.elo
                     }
                     size="xs"
@@ -621,7 +623,7 @@ export function LobbyView({
                                 <span className="truncate">{bot.name}</span>
                               </span>
                               <span className="text-xs font-mono-tabular font-bold text-[#81B64C] shrink-0">
-                                {bot.elo}
+                                {bot.id === 'dummy' ? '?' : bot.elo}
                               </span>
                             </div>
                             <p className="text-[11px] text-[#9E9D9A] mt-0.5 line-clamp-1">
@@ -668,7 +670,7 @@ export function LobbyView({
                                 <span className="truncate">{bot.name}</span>
                               </span>
                               <span className="text-xs font-mono-tabular font-bold text-[#81B64C] shrink-0">
-                                {bot.elo}
+                                {bot.id === 'dummy' ? '?' : bot.elo}
                               </span>
                             </div>
                             <p className="text-[11px] text-[#9E9D9A] mt-0.5 line-clamp-1">

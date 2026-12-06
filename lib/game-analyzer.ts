@@ -1162,54 +1162,157 @@ export function parsePgnForAnalysis(
   };
 }
 
+export function buildSafePgnFromMoves(
+  moves?: ReadonlyArray<{ from?: string; to?: string; promotion?: string; san?: string } | string> | null,
+  fallbackPgn?: string | null
+): string {
+  const trimmedFallback = typeof fallbackPgn === 'string' ? fallbackPgn.trim() : '';
+  const safeMoves = Array.isArray(moves) ? moves : [];
+
+  if (trimmedFallback) {
+    try {
+      const checkPgn = new Chess();
+      checkPgn.loadPgn(trimmedFallback);
+      if (safeMoves.length === 0 || checkPgn.history().length === safeMoves.length) {
+        return checkPgn.pgn() || trimmedFallback;
+      }
+    } catch {
+      // fall through to deterministic replay from move list
+    }
+  }
+
+  if (safeMoves.length > 0) {
+    try {
+      const replay = new Chess();
+      for (const m of safeMoves) {
+        if (!m) break;
+        if (typeof m === 'string') {
+          const mv = replay.move(m);
+          if (!mv) break;
+          continue;
+        }
+        if (m.from && m.to) {
+          const mv = replay.move({
+            from: m.from,
+            to: m.to,
+            ...(m.promotion ? { promotion: m.promotion } : {}),
+          });
+          if (!mv) break;
+        } else if (m.san) {
+          const mv = replay.move(m.san);
+          if (!mv) break;
+        } else {
+          break;
+        }
+      }
+      const generated = replay.pgn();
+      if (generated && generated.trim()) {
+        return generated;
+      }
+    } catch {
+      // fall through to fallback string
+    }
+  }
+
+  return trimmedFallback;
+}
+
 export function gameStateToParsedInput(
   game: GameState,
   myUsername: string,
   lang?: string
 ): ParsedGameInput {
+  const safeWhiteName =
+    (typeof game?.white?.username === 'string' && game.white.username.trim()) ||
+    (normalizeUiLang(lang) === 'it' ? 'Bianco' : 'White');
+  const safeBlackName =
+    (typeof game?.black?.username === 'string' && game.black.username.trim()) ||
+    (normalizeUiLang(lang) === 'it' ? 'Nero' : 'Black');
+
+  const safeMyName = (myUsername || '').trim().toLowerCase();
   const playerColor: PieceColor =
-    !game.white.isBot && game.white.username.toLowerCase() === myUsername.toLowerCase()
+    !game?.white?.isBot && safeMyName && safeWhiteName.toLowerCase() === safeMyName
       ? 'w'
-      : 'b';
+      : !game?.black?.isBot && safeMyName && safeBlackName.toLowerCase() === safeMyName
+        ? 'b'
+        : game?.white?.isBot
+          ? 'b'
+          : 'w';
 
   const result: 'win' | 'loss' | 'draw' =
-    game.winner === 'draw' || !game.winner
+    game?.winner === 'draw' || !game?.winner
       ? 'draw'
       : game.winner === playerColor
         ? 'win'
         : 'loss';
 
   const resultLabel =
-    game.winner === 'w' ? '1-0' : game.winner === 'b' ? '0-1' : '½-½';
+    game?.winner === 'w' ? '1-0' : game?.winner === 'b' ? '0-1' : '½-½';
 
+  const sourceMoves = Array.isArray(game?.moves) ? game.moves : [];
   const rawMoves: RawMoveEntry[] = [];
-  for (let i = 0; i < game.moves.length; i++) {
-    const m = game.moves[i];
-    const fenBefore = i === 0 ? START_FEN : game.moves[i - 1]?.fen || START_FEN;
+  const replay = new Chess();
+  for (let i = 0; i < sourceMoves.length; i++) {
+    const m = sourceMoves[i];
+    if (!m || !m.from || !m.to) continue;
+    const fenBefore =
+      i === 0
+        ? START_FEN
+        : sourceMoves[i - 1]?.fen || replay.fen() || START_FEN;
+    let fenAfter = typeof m.fen === 'string' && m.fen.trim() ? m.fen : '';
+    let san = typeof m.san === 'string' ? m.san : '';
+    let color: PieceColor = m.color === 'b' ? 'b' : 'w';
+    let captured = m.captured;
+    let promotion = m.promotion as 'q' | 'r' | 'b' | 'n' | undefined;
+
+    try {
+      const mv = replay.move({
+        from: m.from,
+        to: m.to,
+        ...(promotion ? { promotion } : {}),
+      });
+      if (mv) {
+        if (!fenAfter) fenAfter = replay.fen();
+        if (!san) san = mv.san;
+        color = mv.color;
+        captured = captured ?? mv.captured;
+        promotion = (promotion ?? mv.promotion) as 'q' | 'r' | 'b' | 'n' | undefined;
+      }
+    } catch {
+      if (!fenAfter) {
+        fenAfter = fenBefore;
+      }
+    }
+
+    if (!san || !fenAfter) continue;
     rawMoves.push({
-      san: m.san,
+      san,
       from: m.from,
       to: m.to,
-      promotion: m.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-      captured: m.captured,
-      color: m.color,
+      promotion,
+      captured,
+      color,
       fenBefore,
-      fenAfter: m.fen,
+      fenAfter,
     });
   }
 
+  const safePgn = buildSafePgnFromMoves(sourceMoves, game?.pgn);
+
   return {
-    id: game.id,
+    id: (typeof game?.id === 'string' && game.id.trim()) || `game_${Date.now().toString(36)}`,
     source: 'biochess',
-    whiteUsername: game.white.username,
-    blackUsername: game.black.username,
-    whiteElo: game.white.elo,
-    blackElo: game.black.elo,
+    whiteUsername: safeWhiteName,
+    blackUsername: safeBlackName,
+    whiteElo: typeof game?.white?.elo === 'number' && Number.isFinite(game.white.elo) ? game.white.elo : undefined,
+    blackElo: typeof game?.black?.elo === 'number' && Number.isFinite(game.black.elo) ? game.black.elo : undefined,
     playerColor,
     result,
     resultLabel,
-    endReason: game.endReason || (normalizeUiLang(lang) === 'it' ? 'Partita BioChess' : 'BioChess Game'),
-    pgn: game.pgn,
+    endReason:
+      (typeof game?.endReason === 'string' && game.endReason.trim()) ||
+      (normalizeUiLang(lang) === 'it' ? 'Partita BioChess' : 'BioChess Game'),
+    pgn: safePgn,
     rawMoves,
   };
 }
@@ -1504,27 +1607,27 @@ export function getMoveVariationOnDemand(move: AnalyzedMove): string[] {
 export function analysisToSavedReview(analysis: FullGameAnalysis): SavedGameReview {
   const mySide = analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
   return {
-    id: analysis.id,
-    whiteUsername: analysis.whiteUsername.slice(0, 32),
-    blackUsername: analysis.blackUsername.slice(0, 32),
-    playerColor: analysis.playerColor,
-    result: analysis.result,
-    accuracyPct: mySide.accuracyPct,
-    openingName: analysis.openingName.slice(0, 80),
-    openingAcc: mySide.openingAcc,
-    middlegameAcc: mySide.middlegameAcc,
-    endgameAcc: mySide.endgameAcc,
-    brilliantCount: mySide.brilliant,
-    greatCount: mySide.great,
-    goodCount: mySide.good,
-    inaccuracyCount: mySide.inaccuracy,
-    mistakeCount: mySide.mistake,
-    blunderCount: mySide.blunder,
-    missedWinCount: mySide.missedWin,
-    movesCount: analysis.moves.length,
-    source: analysis.source,
-    pgn: analysis.pgn.slice(0, 8000),
-    createdAtMs: analysis.analyzedAtMs,
+    id: analysis.id || `rev_${Date.now().toString(36)}`,
+    whiteUsername: (analysis.whiteUsername || 'White').slice(0, 32),
+    blackUsername: (analysis.blackUsername || 'Black').slice(0, 32),
+    playerColor: analysis.playerColor === 'b' ? 'b' : 'w',
+    result: analysis.result === 'win' || analysis.result === 'loss' ? analysis.result : 'draw',
+    accuracyPct: Number.isFinite(mySide?.accuracyPct) ? mySide.accuracyPct : 0,
+    openingName: (analysis.openingName || 'Free Opening').slice(0, 80),
+    openingAcc: Number.isFinite(mySide?.openingAcc) ? mySide.openingAcc : 0,
+    middlegameAcc: Number.isFinite(mySide?.middlegameAcc) ? mySide.middlegameAcc : 0,
+    endgameAcc: Number.isFinite(mySide?.endgameAcc) ? mySide.endgameAcc : 0,
+    brilliantCount: Number.isFinite(mySide?.brilliant) ? mySide.brilliant : 0,
+    greatCount: Number.isFinite(mySide?.great) ? mySide.great : 0,
+    goodCount: Number.isFinite(mySide?.good) ? mySide.good : 0,
+    inaccuracyCount: Number.isFinite(mySide?.inaccuracy) ? mySide.inaccuracy : 0,
+    mistakeCount: Number.isFinite(mySide?.mistake) ? mySide.mistake : 0,
+    blunderCount: Number.isFinite(mySide?.blunder) ? mySide.blunder : 0,
+    missedWinCount: Number.isFinite(mySide?.missedWin) ? mySide.missedWin : 0,
+    movesCount: Array.isArray(analysis.moves) ? analysis.moves.length : 0,
+    source: analysis.source === 'pgn' ? 'pgn' : 'biochess',
+    pgn: (typeof analysis.pgn === 'string' ? analysis.pgn : '').slice(0, 8000),
+    createdAtMs: Number.isFinite(analysis.analyzedAtMs) ? analysis.analyzedAtMs : Date.now(),
   };
 }
 

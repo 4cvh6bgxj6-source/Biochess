@@ -314,3 +314,66 @@ export function isTrainingBot(botId?: BotId | string | null): boolean {
   const def = BOT_DEFINITIONS[botId as BotId];
   return Boolean(def?.hasPostGameReview);
 }
+
+export type PuzzleDifficulty = 'easy' | 'intermediate' | 'hard' | 'master';
+
+export type PuzzleTheme =
+  | 'mate_in_2'
+  | 'mate_in_3'
+  | 'fork'
+  | 'back_rank'
+  | 'smothered_mate'
+  | 'sacrifice'
+  | 'skewer'
+  | 'deflection'
+  | 'underpromotion';
+
+export interface PuzzleStep {
+  from: string;
+  to: string;
+  promotion?: 'q' | 'r' | 'b' | 'n';
+}
+
+export interface DailyPuzzle {
+  id: string;
+  dayNumber: number;
+  rating: number;
+  difficulty: PuzzleDifficulty;
+  theme: PuzzleTheme;
+  fen: string;
+  playerColor: PieceColor;
+  solution: PuzzleStep[];
+  titleByLang: {
+    it: string;
+    en: string;
+    es: string;
+    fr: string;
+    de: string;
+    pt: string;
+    ru: string;
+    zh: string;
+    ja: string;
+    ko: string;
+    ar: string;
+  };
+  hintByLang: {
+    it: string;
+    en: string;
+    es: string;
+    fr: string;
+    de: string;
+    pt: string;
+    ru: string;
+    zh: string;
+    ja: string;
+    ko: string;
+    ar: string;
+  };
+}
+
+export interface SolvedPuzzleRecord {
+  puzzleId: string;
+  attempts: number;
+  solvedAtMs: number;
+}
+

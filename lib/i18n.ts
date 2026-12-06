@@ -1,5 +1,13 @@
 import type { SoundProfileId } from './board-themes';
-import { BOT_DEFINITIONS, TIME_CONTROLS, type BotId, type MoveQuality, type TimeControlId } from './types';
+import {
+  BOT_DEFINITIONS,
+  TIME_CONTROLS,
+  type BotId,
+  type MoveQuality,
+  type PuzzleDifficulty,
+  type PuzzleTheme,
+  type TimeControlId,
+} from './types';
 
 export type SupportedUiLang =
   | 'it'
@@ -131,6 +139,7 @@ export interface UiDictionary {
   analyzeWithCoach: string;
   premoveLabel: string;
   dummyTrainingHint: string;
+  dummyEditHistoryHint: string;
   evaluatedLabel: string;
   analyzedMoveFallback: string;
   unlimitedLabel: string;
@@ -276,6 +285,45 @@ export interface UiDictionary {
   installIosStep1: string;
   installIosStep2: string;
   installIosClose: string;
+  installIframeTitle: string;
+  installIframeDesc: string;
+  installOpenBrowserBtn: string;
+  installBrowserTitle: string;
+  installBrowserDesc: string;
+  // Puzzles
+  navPuzzle: string;
+  puzzleLobbyTitle: string;
+  puzzleLobbySubtitle: string;
+  puzzleDailySpotlight: string;
+  puzzleDailyTag: string;
+  puzzleSolvedCountLabel: string;
+  puzzleFilterAll: string;
+  puzzleSolveBtn: string;
+  puzzleSolvedBtn: string;
+  puzzleSolvedTag: string;
+  puzzleWhiteToMove: string;
+  puzzleBlackToMove: string;
+  puzzleMovesPlural: string;
+  puzzleNoMatchesFilter: string;
+  puzzleResetFiltersBtn: string;
+  puzzleModeBadge: string;
+  puzzleBackToPuzzles: string;
+  puzzleFindBestSeq: string;
+  puzzleYourTurnToMove: string;
+  puzzleCorrectKeepGoing: string;
+  puzzleOpponentReplying: string;
+  puzzleWrongMove: string;
+  puzzleSolvedHeadline: string;
+  puzzleSolvedDesc: string;
+  puzzleSolutionShownHeadline: string;
+  puzzleSolutionShownDesc: string;
+  puzzleHintBtn: string;
+  puzzleShowSolutionBtn: string;
+  puzzleRetryBtn: string;
+  puzzleNextPuzzleBtn: string;
+  puzzleStepProgress: string;
+  puzzleMovesHistoryTitle: string;
+  puzzleMovesHistoryEmpty: string;
 }
 
 const IT: UiDictionary = {
@@ -382,6 +430,7 @@ const IT: UiDictionary = {
   premoveLabel: 'Premossa',
   dummyTrainingHint:
     'Modalità Dummy: muovi entrambi i colori. Le premosse si usano contro i Bot o giocatori online.',
+  dummyEditHistoryHint: 'Muovi sulla scacchiera per modificare da questa mossa.',
   evaluatedLabel: 'Valutata',
   analyzedMoveFallback: 'Mossa analizzata',
   unlimitedLabel: 'Senza tempo',
@@ -531,11 +580,52 @@ const IT: UiDictionary = {
   errMoveServer: 'Errore del server durante il salvataggio della mossa.',
   errMoveSync: 'Errore di sincronizzazione: stato della scacchiera aggiornato.',
   errRematchFailed: 'Impossibile avviare la rivincita al momento{reason}. Riprova.',
-  installAppBtn: 'Installa App',
-  installIosTitle: 'Aggiungi BioChess alla Home',
+  installAppBtn: 'Install Game',
+  installIosTitle: 'Installa BioChess sul Telefono',
   installIosStep1: '1. Tocca il pulsante Condividi nella barra di Safari.',
   installIosStep2: '2. Scorri e seleziona Aggiungi alla schermata Home.',
   installIosClose: 'Chiudi',
+  installIframeTitle: 'Installa BioChess nella Home del Telefono',
+  installIframeDesc:
+    'Nell’anteprima incorporata i browser bloccano l’installazione automatica. Apri BioChess direttamente nel browser del telefono e tocca Install Game per aggiungerlo alla schermata Home.',
+  installOpenBrowserBtn: 'Apri nel Browser',
+  installBrowserTitle: 'Installa BioChess nella Schermata Home',
+  installBrowserDesc:
+    'Per sicurezza, i browser richiedono una conferma di sistema per aggiungere l’app alla schermata Home. Apri il menu del browser (⋮) e seleziona "Installa app" o "Aggiungi a schermata Home".',
+  navPuzzle: 'Puzzle',
+  puzzleLobbyTitle: 'Puzzle Giornalieri',
+  puzzleLobbySubtitle:
+    'Affina il calcolo tattico con combinazioni giornaliere verificate, dalla base al livello maestro.',
+  puzzleDailySpotlight: 'Puzzle del Giorno',
+  puzzleDailyTag: 'Giornaliero',
+  puzzleSolvedCountLabel: 'Risolti',
+  puzzleFilterAll: 'Tutti',
+  puzzleSolveBtn: 'Risolvi',
+  puzzleSolvedBtn: 'Rivedi',
+  puzzleSolvedTag: 'Risolto',
+  puzzleWhiteToMove: 'Muove il Bianco',
+  puzzleBlackToMove: 'Muove il Nero',
+  puzzleMovesPlural: 'mosse',
+  puzzleNoMatchesFilter: 'Nessun puzzle corrisponde ai filtri selezionati.',
+  puzzleResetFiltersBtn: 'Mostra tutti i puzzle',
+  puzzleModeBadge: 'Puzzle',
+  puzzleBackToPuzzles: 'Puzzle',
+  puzzleFindBestSeq: 'Trova la sequenza tattica vincente sulla scacchiera.',
+  puzzleYourTurnToMove: 'Tocca a te',
+  puzzleCorrectKeepGoing: 'Ottima mossa! Continua con la sequenza migliore.',
+  puzzleOpponentReplying: 'Risposta avversaria in corso...',
+  puzzleWrongMove: 'Mossa imprecisa. Prova una continuazione diversa.',
+  puzzleSolvedHeadline: 'Puzzle completato!',
+  puzzleSolvedDesc: 'Hai trovato l’intera combinazione vincente.',
+  puzzleSolutionShownHeadline: 'Soluzione mostrata',
+  puzzleSolutionShownDesc: 'Puoi riprovare il puzzle da capo o passare al prossimo.',
+  puzzleHintBtn: 'Suggerimento',
+  puzzleShowSolutionBtn: 'Mostra soluzione',
+  puzzleRetryBtn: 'Riprova',
+  puzzleNextPuzzleBtn: 'Prossimo puzzle',
+  puzzleStepProgress: 'Mossa {current} di {total}',
+  puzzleMovesHistoryTitle: 'Sequenza giocata',
+  puzzleMovesHistoryEmpty: 'Gioca la prima mossa sulla scacchiera per iniziare il puzzle.',
 };
 
 const EN: UiDictionary = {
@@ -642,6 +732,7 @@ const EN: UiDictionary = {
   premoveLabel: 'Premove',
   dummyTrainingHint:
     'Dummy mode: you move both sides. Premoves are active against Bots & online players.',
+  dummyEditHistoryHint: 'Play a move on the board to edit from here.',
   evaluatedLabel: 'Evaluated',
   analyzedMoveFallback: 'Analyzed move',
   unlimitedLabel: 'Unlimited',
@@ -791,11 +882,52 @@ const EN: UiDictionary = {
   errMoveServer: 'Server error while saving the move.',
   errMoveSync: 'Synchronization error: board state was already updated.',
   errRematchFailed: 'Unable to start rematch right now{reason}. Please try again.',
-  installAppBtn: 'Install App',
-  installIosTitle: 'Install BioChess on iPhone / iPad',
+  installAppBtn: 'Install Game',
+  installIosTitle: 'Install BioChess on Phone Home Screen',
   installIosStep1: '1. Tap the Share button in Safari toolbar.',
   installIosStep2: '2. Scroll down and tap Add to Home Screen.',
   installIosClose: 'Close',
+  installIframeTitle: 'Install BioChess to Phone Home Screen',
+  installIframeDesc:
+    'Embedded previews block native phone app installation. Open BioChess directly in your phone browser and tap Install Game to add it to your Home Screen.',
+  installOpenBrowserBtn: 'Open in Browser',
+  installBrowserTitle: 'Add BioChess to Home Screen',
+  installBrowserDesc:
+    'For security, browsers require one system confirmation to place an app on your Home Screen. Open your browser menu (⋮) and choose "Install app" or "Add to Home screen".',
+  navPuzzle: 'Puzzle',
+  puzzleLobbyTitle: 'Daily Puzzles',
+  puzzleLobbySubtitle:
+    'Sharpen your tactical vision with verified daily chess puzzles from beginner to master level.',
+  puzzleDailySpotlight: 'Puzzle of the Day',
+  puzzleDailyTag: 'Daily',
+  puzzleSolvedCountLabel: 'Solved',
+  puzzleFilterAll: 'All',
+  puzzleSolveBtn: 'Solve',
+  puzzleSolvedBtn: 'Review',
+  puzzleSolvedTag: 'Solved',
+  puzzleWhiteToMove: 'White to move',
+  puzzleBlackToMove: 'Black to move',
+  puzzleMovesPlural: 'moves',
+  puzzleNoMatchesFilter: 'No puzzles match the selected filters.',
+  puzzleResetFiltersBtn: 'Show all puzzles',
+  puzzleModeBadge: 'Puzzle',
+  puzzleBackToPuzzles: 'Puzzles',
+  puzzleFindBestSeq: 'Find the winning tactical sequence on the board.',
+  puzzleYourTurnToMove: 'Your turn',
+  puzzleCorrectKeepGoing: 'Great move! Keep going with the best continuation.',
+  puzzleOpponentReplying: 'Opponent replying...',
+  puzzleWrongMove: 'Not the best move. Try a sharper continuation.',
+  puzzleSolvedHeadline: 'Puzzle solved!',
+  puzzleSolvedDesc: 'You found the complete winning sequence.',
+  puzzleSolutionShownHeadline: 'Solution revealed',
+  puzzleSolutionShownDesc: 'Retry this puzzle from the start or continue to the next one.',
+  puzzleHintBtn: 'Hint',
+  puzzleShowSolutionBtn: 'Show solution',
+  puzzleRetryBtn: 'Retry',
+  puzzleNextPuzzleBtn: 'Next puzzle',
+  puzzleStepProgress: 'Move {current} of {total}',
+  puzzleMovesHistoryTitle: 'Played sequence',
+  puzzleMovesHistoryEmpty: 'Make the first move on the board to solve this puzzle.',
 };
 
 const ES: UiDictionary = {
@@ -903,6 +1035,7 @@ const ES: UiDictionary = {
   premoveLabel: 'Pre-jugada',
   dummyTrainingHint:
     'Modo Dummy: mueves ambos bandos. Las pre-jugadas funcionan contra Bots o jugadores en línea.',
+  dummyEditHistoryHint: 'Mueve en el tablero para modificar desde esta jugada.',
   evaluatedLabel: 'Evaluada',
   analyzedMoveFallback: 'Jugada analizada',
   unlimitedLabel: 'Sin tiempo',
@@ -1156,6 +1289,7 @@ const FR: UiDictionary = {
   premoveLabel: 'Précoup',
   dummyTrainingHint:
     'Mode Dummy : jouez les deux camps. Les précoups s’activent face aux Bots ou en ligne.',
+  dummyEditHistoryHint: 'Jouez un coup sur l’échiquier pour modifier à partir d’ici.',
   evaluatedLabel: 'Évalué',
   analyzedMoveFallback: 'Coup analysé',
   unlimitedLabel: 'Sans limite',
@@ -1402,6 +1536,7 @@ const DE: UiDictionary = {
   premoveLabel: 'Vorauszug',
   dummyTrainingHint:
     'Dummy-Modus: Du ziehst beide Seiten. Vorauszüge gelten gegen Bots & Online-Gegner.',
+  dummyEditHistoryHint: 'Ziehe auf dem Brett, um ab diesem Zug zu ändern.',
   evaluatedLabel: 'Bewertet',
   analyzedMoveFallback: 'Analysierter Zug',
   unlimitedLabel: 'Unbegrenzt',
@@ -1646,6 +1781,7 @@ const PT: UiDictionary = {
   analyzeWithCoach: 'Revisão Coach',
   premoveLabel: 'Pré-lance',
   dummyTrainingHint: 'Modo Dummy: você move ambos os lados. Pré-lances ativos contra Bots e online.',
+  dummyEditHistoryHint: 'Jogue no tabuleiro para editar a partir deste lance.',
   evaluatedLabel: 'Avaliado',
   analyzedMoveFallback: 'Lance analisado',
   unlimitedLabel: 'Sem tempo',
@@ -1885,6 +2021,7 @@ const RU: UiDictionary = {
   analyzeWithCoach: 'Разбор с Коучем',
   premoveLabel: 'Предход',
   dummyTrainingHint: 'Режим Dummy: двигайте фигуры обеих сторон.',
+  dummyEditHistoryHint: 'Сделайте ход на доске, чтобы изменить с этого места.',
   evaluatedLabel: 'Оценено',
   analyzedMoveFallback: 'Ход проанализирован',
   unlimitedLabel: 'Без времени',
@@ -2105,6 +2242,7 @@ const ZH: UiDictionary = {
   analyzeWithCoach: '教练复盘',
   premoveLabel: '预走棋',
   dummyTrainingHint: '自由练习模式：您可同时走动双方棋子。',
+  dummyEditHistoryHint: '在棋盘上走棋即可从此处修改着法。',
   evaluatedLabel: '已评估',
   analyzedMoveFallback: '已分析着法',
   unlimitedLabel: '不限时',
@@ -2326,6 +2464,7 @@ const JA: UiDictionary = {
   analyzeWithCoach: 'コーチレビュー',
   premoveLabel: 'プリムーブ',
   dummyTrainingHint: 'ダミーモード: 両方の手番を動かせます。',
+  dummyEditHistoryHint: '盤面で指すとこの手から修正できます。',
   evaluatedLabel: '評価済み',
   analyzedMoveFallback: '解析済み',
   unlimitedLabel: '時間無制限',
@@ -2547,6 +2686,7 @@ const KO: UiDictionary = {
   analyzeWithCoach: '코치 복기',
   premoveLabel: '프리무브',
   dummyTrainingHint: '더미 모드: 양쪽 기물을 모두 움직일 수 있습니다.',
+  dummyEditHistoryHint: '보드에서 수를 두면 이 지점부터 수정할 수 있습니다.',
   evaluatedLabel: '평가됨',
   analyzedMoveFallback: '분석된 수',
   unlimitedLabel: '시간 무제한',
@@ -2768,6 +2908,7 @@ const AR: UiDictionary = {
   analyzeWithCoach: 'مراجعة المدرب',
   premoveLabel: 'نقلة مسبقة',
   dummyTrainingHint: 'وضع التدريب: يمكنك تحريك كلا اللونين.',
+  dummyEditHistoryHint: 'العب نقلة على الرقعة للتعديل من هذه النقطة.',
   evaluatedLabel: 'تم التقييم',
   analyzedMoveFallback: 'نقلة محللة',
   unlimitedLabel: 'بدون وقت',
@@ -3629,4 +3770,199 @@ export function translateEndReason(rawReason?: string | null, lang?: string): st
 
   return reason;
 }
+
+const PUZZLE_DIFFICULTY_LABELS: Record<
+  PuzzleDifficulty,
+  Record<SupportedUiLang, string>
+> = {
+  easy: {
+    it: 'Facile',
+    en: 'Easy',
+    es: 'Fácil',
+    fr: 'Facile',
+    de: 'Leicht',
+    pt: 'Fácil',
+    ru: 'Лёгкий',
+    zh: '简单',
+    ja: '初級',
+    ko: '초급',
+    ar: 'سهل',
+  },
+  intermediate: {
+    it: 'Intermedio',
+    en: 'Intermediate',
+    es: 'Intermedio',
+    fr: 'Intermédiaire',
+    de: 'Mittel',
+    pt: 'Intermediário',
+    ru: 'Средний',
+    zh: '中级',
+    ja: '中級',
+    ko: '중급',
+    ar: 'متوسط',
+  },
+  hard: {
+    it: 'Difficile',
+    en: 'Hard',
+    es: 'Difícil',
+    fr: 'Difficile',
+    de: 'Schwer',
+    pt: 'Difícil',
+    ru: 'Сложный',
+    zh: '困难',
+    ja: '上級',
+    ko: '상급',
+    ar: 'صعب',
+  },
+  master: {
+    it: 'Maestro',
+    en: 'Master',
+    es: 'Maestro',
+    fr: 'Maître',
+    de: 'Meister',
+    pt: 'Mestre',
+    ru: 'Мастер',
+    zh: '大师',
+    ja: 'マスター',
+    ko: '마스터',
+    ar: 'أستاذ',
+  },
+};
+
+const PUZZLE_THEME_LABELS: Record<PuzzleTheme, Record<SupportedUiLang, string>> = {
+  mate_in_2: {
+    it: 'Matto in 2',
+    en: 'Mate in 2',
+    es: 'Mate en 2',
+    fr: 'Mat en 2',
+    de: 'Matt in 2',
+    pt: 'Mate em 2',
+    ru: 'Мат в 2 хода',
+    zh: '两步杀',
+    ja: '2手詰',
+    ko: '2수 메이트',
+    ar: 'مات في نقلتين',
+  },
+  mate_in_3: {
+    it: 'Matto in 3',
+    en: 'Mate in 3',
+    es: 'Mate en 3',
+    fr: 'Mat en 3',
+    de: 'Matt in 3',
+    pt: 'Mate em 3',
+    ru: 'Мат в 3 хода',
+    zh: '三步杀',
+    ja: '3手詰',
+    ko: '3수 메이트',
+    ar: 'مات في 3 نقلات',
+  },
+  fork: {
+    it: 'Forchetta',
+    en: 'Fork',
+    es: 'Horquilla',
+    fr: 'Fourchette',
+    de: 'Gabel',
+    pt: 'Garfo',
+    ru: 'Вилка',
+    zh: '捉双',
+    ja: 'フォーク',
+    ko: '포크',
+    ar: 'شوكة',
+  },
+  back_rank: {
+    it: 'Ottava traversa',
+    en: 'Back Rank',
+    es: 'Octava fila',
+    fr: 'Couloir',
+    de: 'Grundreihe',
+    pt: 'Oitava fila',
+    ru: 'Последняя горизонталь',
+    zh: '底线杀',
+    ja: 'バックランク',
+    ko: '백랭크',
+    ar: 'الصف الأخير',
+  },
+  smothered_mate: {
+    it: 'Matto affogato',
+    en: 'Smothered Mate',
+    es: 'Mate de la coz',
+    fr: 'Mat à l’étouffée',
+    de: 'Ersticktes Matt',
+    pt: 'Mate sufocado',
+    ru: 'Спёртый мат',
+    zh: '闷杀',
+    ja: 'スマザードメイト',
+    ko: '스머더드 메이트',
+    ar: 'مات الخنق',
+  },
+  sacrifice: {
+    it: 'Sacrificio',
+    en: 'Sacrifice',
+    es: 'Sacrificio',
+    fr: 'Sacrifice',
+    de: 'Opfer',
+    pt: 'Sacrifício',
+    ru: 'Жертва',
+    zh: '弃子',
+    ja: 'サクリファイス',
+    ko: '희생',
+    ar: 'تضحية',
+  },
+  skewer: {
+    it: 'Infilata',
+    en: 'Skewer',
+    es: 'Enfilada',
+    fr: 'Enfilade',
+    de: 'Spieß',
+    pt: 'Espeto',
+    ru: 'Линейный удар',
+    zh: '串打',
+    ja: 'スキュワー',
+    ko: '스큐어',
+    ar: 'سيخ',
+  },
+  deflection: {
+    it: 'Deviazione',
+    en: 'Deflection',
+    es: 'Desviación',
+    fr: 'Déviation',
+    de: 'Ablenkung',
+    pt: 'Desvio',
+    ru: 'Отвлечение',
+    zh: '引离',
+    ja: 'ディフレクション',
+    ko: '유인',
+    ar: 'تشتيت',
+  },
+  underpromotion: {
+    it: 'Sottopromozione',
+    en: 'Underpromotion',
+    es: 'Subpromoción',
+    fr: 'Sous-promotion',
+    de: 'Unterverwandlung',
+    pt: 'Subpromoção',
+    ru: 'Слабое превращение',
+    zh: '低升变',
+    ja: 'アンダープロモーション',
+    ko: '언더프로모션',
+    ar: 'ترقية صغرى',
+  },
+};
+
+export function getLocalizedPuzzleDifficulty(
+  difficulty: PuzzleDifficulty,
+  lang?: string
+): string {
+  const code = normalizeUiLang(lang);
+  return PUZZLE_DIFFICULTY_LABELS[difficulty]?.[code] || PUZZLE_DIFFICULTY_LABELS[difficulty].en;
+}
+
+export function getLocalizedPuzzleTheme(
+  theme: PuzzleTheme,
+  lang?: string
+): string {
+  const code = normalizeUiLang(lang);
+  return PUZZLE_THEME_LABELS[theme]?.[code] || PUZZLE_THEME_LABELS[theme].en;
+}
+
 

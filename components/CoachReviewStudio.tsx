@@ -338,6 +338,9 @@ export function CoachReviewStudio({
       if (autoLaunchedKeyRef.current === key) return;
       try {
         const parsed = gameStateToParsedInput(initialGame, myUsername, lang);
+        if (parsed.rawMoves.length === 0) {
+          throw new Error(dict.coachReadGameError);
+        }
         const timer = setTimeout(() => {
           if (autoLaunchedKeyRef.current === key) return;
           autoLaunchedKeyRef.current = key;

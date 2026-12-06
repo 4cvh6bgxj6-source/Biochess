@@ -12,7 +12,16 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { Bot, GraduationCap, Loader2, LogOut, Swords, TrendingUp, Trophy } from 'lucide-react';
+import {
+  Bot,
+  GraduationCap,
+  Loader2,
+  LogOut,
+  Puzzle,
+  Swords,
+  TrendingUp,
+  Trophy,
+} from 'lucide-react';
 import type {
   BotId,
   Challenge,
@@ -38,6 +47,7 @@ import {
   buildChessWithHistory,
   cancelPendingChallenge,
   claimTimeoutInFirestore,
+  classifyMoveFirestoreError,
   createBotGameInFirestore,
   offerDrawInFirestore,
   registerBioChessUsername,
@@ -47,6 +57,7 @@ import {
   respondToChallenge,
   runBotTurnInFirestore,
   saveGameReviewToFirestore,
+  saveSolvedPuzzleToFirestore,
   sendChallengeToUser,
   sendPlayerChatAndMaybeBotReply,
   setPresence,
@@ -57,6 +68,7 @@ import {
   subscribeMyGameReviews,
   subscribeMyGames,
   subscribeMyProfile,
+  subscribeMySolvedPuzzles,
   subscribeOnlinePlayers,
   subscribeRecentMatches,
   submitMoveToFirestore,
@@ -64,8 +76,11 @@ import {
   updateUserLocale,
   type GameDocSnapshot,
 } from '@/lib/firestore-chess';
+import { buildSafePgnFromMoves } from '@/lib/game-analyzer';
+import { DAILY_PUZZLES, getPuzzleById } from '@/lib/puzzles';
 import { UsernameGateModal } from './UsernameGateModal';
 import { LobbyView, type LobbyTab } from './LobbyView';
+import { PuzzleLobby } from './PuzzleLobby';
 import { GameWorkspace } from './GameWorkspace';
 import { CoachReviewStudio } from './CoachReviewStudio';
 import { StatsDashboard } from './StatsDashboard';
@@ -79,6 +94,7 @@ interface QueuedMoveEntry {
   id: string;
   gameId: string;
   ply: number;
+  branchFromPly?: number;
   from: string;
   to: string;
   promotion?: 'q' | 'r' | 'b' | 'n';
@@ -120,7 +136,11 @@ export function ChessApp() {
     messages: ChatMessage[];
   }>({ gameId: '', messages: [] });
 
-  const [viewMode, setViewMode] = useState<'lobby' | 'game' | 'coach' | 'stats'>('lobby');
+  const [viewMode, setViewMode] = useState<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles'>('lobby');
+  const [workspaceMode, setWorkspaceMode] = useState<'match' | 'puzzle'>('match');
+  const [activePuzzleId, setActivePuzzleId] = useState<string | null>(null);
+  const [localSolvedPuzzleIds, setLocalSolvedPuzzleIds] = useState<string[]>([]);
+  const [firestoreSolvedPuzzleIds, setFirestoreSolvedPuzzleIds] = useState<string[]>([]);
   const [lobbyTab, setLobbyTab] = useState<LobbyTab>('challenge');
   const [savedReviews, setSavedReviews] = useState<SavedGameReview[]>([]);
   const [coachTargetGame, setCoachTargetGame] = useState<GameState | null>(null);
@@ -147,7 +167,8 @@ export function ChessApp() {
   const latestGameRef = useRef<GameState | null>(null);
   const liveTimesRef = useRef<{ w: number; b: number }>({ w: 0, b: 0 });
   const activeGameIdRef = useRef<string | null>(null);
-  const viewModeRef = useRef<'lobby' | 'game' | 'coach' | 'stats'>('lobby');
+  const viewModeRef = useRef<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles'>('lobby');
+  const workspaceModeRef = useRef<'match' | 'puzzle'>('match');
   const profileActiveGameIdRef = useRef<string>('');
   const hasRestoredInitialGameRef = useRef(false);
   const knownActivePvpIdsRef = useRef<Set<string>>(new Set());
@@ -167,10 +188,14 @@ export function ChessApp() {
   const prevIncomingChallengeIdsRef = useRef<Set<string>>(new Set());
   const lastLocallyPlayedMoveRef = useRef<{ gameId: string; ply: number } | null>(null);
   const isFlushingQueueRef = useRef<boolean>(false);
+  const flushPromiseRef = useRef<Promise<void> | null>(null);
+  const resignInFlightGameIdRef = useRef<string | null>(null);
   const rematchInFlightGameIdRef = useRef<string | null>(null);
   const [isSubmittingMove, setIsSubmittingMove] = useState(false);
+  const [isResignSubmitting, setIsResignSubmitting] = useState(false);
   const [isRematchSubmitting, setIsRematchSubmitting] = useState(false);
   const authUserRef = useRef<User | null>(null);
+  const profileRef = useRef<PlayerSummary | null>(null);
   const activeGameRef = useRef<GameState | null>(null);
   const activeGameDocRef = useRef<GameDocSnapshot | null>(null);
   const activeMovesStateRef = useRef<{ gameId: string; moves: GameMove[] }>({
@@ -187,6 +212,7 @@ export function ChessApp() {
   const lastCommittedInFlushRef = useRef<{
     gameId: string;
     movesCount: number;
+    isFromBranch?: boolean;
     fen: string;
     pgn: string;
     turn: PieceColor;
@@ -207,6 +233,8 @@ export function ChessApp() {
   const openGameRoom = useCallback((gameId: string) => {
     if (!gameId) return;
     knownActivePvpIdsRef.current.add(gameId);
+    workspaceModeRef.current = 'match';
+    setWorkspaceMode('match');
     if (activeGameIdRef.current === gameId) {
       viewModeRef.current = 'game';
       setViewMode('game');
@@ -219,12 +247,15 @@ export function ChessApp() {
     botTurnKeyRef.current = '';
     lastLocallyPlayedMoveRef.current = null;
     isFlushingQueueRef.current = false;
+    flushPromiseRef.current = null;
+    resignInFlightGameIdRef.current = null;
     rematchInFlightGameIdRef.current = null;
     timeoutClaimedIdRef.current = null;
     pendingCommitQueueRef.current = [];
     optimisticMovesRef.current = [];
     lastCommittedInFlushRef.current = null;
     setIsSubmittingMove(false);
+    setIsResignSubmitting(false);
     setIsRematchSubmitting(false);
     setOptimisticMoves([]);
     setLiveClock(null);
@@ -390,6 +421,11 @@ export function ChessApp() {
         setSavedReviews([]);
         setCoachTargetGame(null);
         setCoachTargetPgn(null);
+        workspaceModeRef.current = 'match';
+        setWorkspaceMode('match');
+        setActivePuzzleId(null);
+        setLocalSolvedPuzzleIds([]);
+        setFirestoreSolvedPuzzleIds([]);
         setViewMode('lobby');
         hasRestoredInitialGameRef.current = false;
         knownActivePvpIdsRef.current = new Set();
@@ -401,10 +437,15 @@ export function ChessApp() {
         eloRetryTimersRef.current = {};
         eloRetryCountRef.current = {};
         isFlushingQueueRef.current = false;
+        flushPromiseRef.current = null;
+        resignInFlightGameIdRef.current = null;
+        rematchInFlightGameIdRef.current = null;
         pendingCommitQueueRef.current = [];
         optimisticMovesRef.current = [];
         lastCommittedInFlushRef.current = null;
         setIsSubmittingMove(false);
+        setIsResignSubmitting(false);
+        setIsRematchSubmitting(false);
         setOptimisticMoves([]);
       }
     });
@@ -451,6 +492,10 @@ export function ChessApp() {
   }, [viewMode]);
 
   useEffect(() => {
+    workspaceModeRef.current = workspaceMode;
+  }, [workspaceMode]);
+
+  useEffect(() => {
     profileActiveGameIdRef.current = profile?.activeGameId || '';
   }, [profile?.activeGameId]);
 
@@ -470,9 +515,9 @@ export function ChessApp() {
     };
 
     pendingPresenceSentAtRef.current = Date.now();
-    void setPresence(uid, true).catch((err: Error) =>
-      setRuntimeFatalError(err)
-    );
+    void setPresence(uid, true).catch((err: Error) => {
+      console.warn('[BioChess][Presence] Initial presence warning:', err);
+    });
 
     const heartbeat = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -575,6 +620,7 @@ export function ChessApp() {
           }
           const isCurrentlyInActiveGame = Boolean(
             viewModeRef.current === 'game' &&
+              workspaceModeRef.current === 'match' &&
               activeGameIdRef.current &&
               activeGameDocRef.current?.id === activeGameIdRef.current &&
               activeGameDocRef.current.status === 'active'
@@ -593,6 +639,15 @@ export function ChessApp() {
     );
 
     const unsubMyReviews = subscribeMyGameReviews(uid, setSavedReviews, handleListenerError);
+    const unsubMyPuzzles = subscribeMySolvedPuzzles(
+      uid,
+      (records) => {
+        setFirestoreSolvedPuzzleIds(records.map((r) => r.puzzleId));
+      },
+      (err) => {
+        console.warn('[BioChess][Puzzles] Solved puzzles listener warning:', err);
+      }
+    );
 
     return () => {
       unsubOnline();
@@ -601,8 +656,59 @@ export function ChessApp() {
       unsubChallenges();
       unsubMyGames();
       unsubMyReviews();
+      unsubMyPuzzles();
     };
   }, [authReady, authUser, hasProfile, handleListenerError, attemptSettleGameElo, openGameRoom]);
+
+  useEffect(() => {
+    if (!authUser || !hasProfile || typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(`biochess_solved_puzzles_${authUser.uid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          queueMicrotask(() => {
+            setLocalSolvedPuzzleIds(parsed.filter((v): v is string => typeof v === 'string'));
+          });
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [authUser, hasProfile]);
+
+  const solvedPuzzleIds = useMemo(
+    () => new Set<string>([...localSolvedPuzzleIds, ...firestoreSolvedPuzzleIds]),
+    [localSolvedPuzzleIds, firestoreSolvedPuzzleIds]
+  );
+
+  const activePuzzle = useMemo(() => getPuzzleById(activePuzzleId), [activePuzzleId]);
+
+  const handlePuzzleSolved = useCallback(
+    (puzzleId: string, attempts: number) => {
+      setLocalSolvedPuzzleIds((prev) => {
+        if (prev.includes(puzzleId)) return prev;
+        const next = [...prev, puzzleId];
+        if (authUser && typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(
+              `biochess_solved_puzzles_${authUser.uid}`,
+              JSON.stringify(next)
+            );
+          } catch {
+            // ignore storage errors
+          }
+        }
+        return next;
+      });
+      if (authUser) {
+        void saveSolvedPuzzleToFirestore(authUser.uid, puzzleId, attempts).catch((err: Error) => {
+          console.warn('[BioChess][Puzzles] Save solved puzzle warning:', err);
+        });
+      }
+    },
+    [authUser]
+  );
 
   // Settle ELO immediately when activeGameDoc finishes (even if user has >500 historical games)
   useEffect(() => {
@@ -646,28 +752,74 @@ export function ChessApp() {
 
   const activeGame: GameState | null = useMemo(() => {
     if (!activeGameId || !activeGameDoc || activeGameDoc.id !== activeGameId) return null;
-    const baseMoves = activeMovesState.gameId === activeGameId ? activeMovesState.moves : [];
-    const messages = activeMessagesState.gameId === activeGameId ? activeMessagesState.messages : [];
+    const safeDocMovesCount =
+      typeof activeGameDoc.movesCount === 'number' && Number.isFinite(activeGameDoc.movesCount)
+        ? Math.max(0, Math.round(activeGameDoc.movesCount))
+        : 0;
+    const rawMoves =
+      activeMovesState.gameId === activeGameId && Array.isArray(activeMovesState.moves)
+        ? activeMovesState.moves
+        : [];
+    const baseMoves = rawMoves.slice(0, safeDocMovesCount);
+    const messages =
+      activeMessagesState.gameId === activeGameId && Array.isArray(activeMessagesState.messages)
+        ? activeMessagesState.messages
+        : [];
     const assembled = assembleGameState(activeGameDoc, baseMoves, messages);
 
     const queuedForGame = optimisticMoves.filter((q) => q.gameId === activeGameId);
-    if (assembled.status === 'active' && queuedForGame.length > 0) {
-      const unseenMoves = queuedForGame
-        .filter((q) => q.ply > baseMoves.length)
-        .map((q) => q.move);
-      const uncommitted = queuedForGame.filter((q) => q.ply > activeGameDoc.movesCount);
-      const latestUncommitted =
-        uncommitted.length > 0 ? uncommitted[uncommitted.length - 1] : null;
-
-      if (unseenMoves.length > 0 || latestUncommitted) {
+    if (queuedForGame.length > 0) {
+      let lastBranchIdx = -1;
+      for (let i = queuedForGame.length - 1; i >= 0; i--) {
+        if (queuedForGame[i].branchFromPly !== undefined) {
+          lastBranchIdx = i;
+          break;
+        }
+      }
+      if (lastBranchIdx >= 0) {
+        const branchStart = Math.max(0, queuedForGame[lastBranchIdx].branchFromPly ?? 0);
+        const branchTail = queuedForGame.slice(lastBranchIdx);
+        const latestBranch = branchTail[branchTail.length - 1];
+        const nextMoves = [...baseMoves.slice(0, branchStart), ...branchTail.map((q) => q.move)];
         return {
           ...assembled,
-          fen: latestUncommitted ? latestUncommitted.fen : assembled.fen,
-          pgn: latestUncommitted ? latestUncommitted.pgn : assembled.pgn,
-          turn: latestUncommitted ? latestUncommitted.turn : assembled.turn,
-          moves: unseenMoves.length > 0 ? [...baseMoves, ...unseenMoves] : baseMoves,
+          fen: latestBranch?.fen || assembled.fen,
+          pgn:
+            (typeof latestBranch?.pgn === 'string' && latestBranch.pgn) ||
+            buildSafePgnFromMoves(nextMoves, assembled.pgn),
+          turn: latestBranch?.turn || assembled.turn,
+          status: 'active',
+          moves: nextMoves,
         };
       }
+      if (assembled.status === 'active') {
+        const unseenMoves = queuedForGame
+          .filter((q) => q.ply > baseMoves.length)
+          .map((q) => q.move);
+        const uncommitted = queuedForGame.filter((q) => q.ply > safeDocMovesCount);
+        const latestUncommitted =
+          uncommitted.length > 0 ? uncommitted[uncommitted.length - 1] : null;
+        const nextMoves = unseenMoves.length > 0 ? [...baseMoves, ...unseenMoves] : baseMoves;
+
+        if (unseenMoves.length > 0 || latestUncommitted) {
+          return {
+            ...assembled,
+            fen: latestUncommitted?.fen || assembled.fen,
+            pgn:
+              (typeof latestUncommitted?.pgn === 'string' && latestUncommitted.pgn) ||
+              buildSafePgnFromMoves(nextMoves, assembled.pgn),
+            turn: latestUncommitted?.turn || assembled.turn,
+            moves: nextMoves,
+          };
+        }
+      }
+    }
+
+    if (baseMoves.length > 0 && !assembled.pgn.trim()) {
+      return {
+        ...assembled,
+        pgn: buildSafePgnFromMoves(baseMoves, assembled.pgn),
+      };
     }
 
     return assembled;
@@ -678,14 +830,21 @@ export function ChessApp() {
     const docId = activeGameDoc?.id || '';
     const docMoves = activeGameDoc?.movesCount ?? 0;
     const docStatus = activeGameDoc?.status || 'active';
-    const subMovesLen =
-      activeMovesState.gameId === activeGameId ? activeMovesState.moves.length : 0;
+    const docFen = activeGameDoc?.fen || '';
+    const subMoves =
+      activeMovesState.gameId === activeGameId ? activeMovesState.moves : [];
+    const subMovesLen = subMoves.length;
+    const isDummyDoc = Boolean(activeGameDoc?.isBotGame && activeGameDoc?.botId === 'dummy');
 
     if (
       lastCommittedInFlushRef.current &&
       (!activeGameId ||
         lastCommittedInFlushRef.current.gameId !== activeGameId ||
-        (docId === activeGameId && docMoves >= lastCommittedInFlushRef.current.movesCount))
+        (docId === activeGameId &&
+          (lastCommittedInFlushRef.current.isFromBranch
+            ? docMoves === lastCommittedInFlushRef.current.movesCount &&
+              docFen === lastCommittedInFlushRef.current.fen
+            : docMoves >= lastCommittedInFlushRef.current.movesCount)))
     ) {
       lastCommittedInFlushRef.current = null;
     }
@@ -693,7 +852,27 @@ export function ChessApp() {
     const filtered = optimisticMovesRef.current.filter((q) => {
       if (!activeGameId || q.gameId !== activeGameId) return false;
       if (docId === activeGameId) {
-        if (docStatus !== 'active') return false;
+        if (q.branchFromPly !== undefined) {
+          const committedBranchMatches =
+            docMoves >= q.ply &&
+            subMovesLen >= q.ply &&
+            subMoves[q.ply - 1]?.fen === q.fen;
+          if (committedBranchMatches) return false;
+          return true;
+        }
+        const hasUncommittedBranchBefore = optimisticMovesRef.current.some(
+          (b) =>
+            b.gameId === q.gameId &&
+            b.branchFromPly !== undefined &&
+            b.ply <= q.ply &&
+            !(
+              docMoves >= b.ply &&
+              subMovesLen >= b.ply &&
+              subMoves[b.ply - 1]?.fen === b.fen
+            )
+        );
+        if (hasUncommittedBranchBefore) return true;
+        if (docStatus !== 'active' && !isDummyDoc && subMovesLen >= docMoves) return false;
         if (q.ply <= docMoves && q.ply <= subMovesLen) return false;
       }
       return true;
@@ -711,8 +890,11 @@ export function ChessApp() {
     activeGameDoc?.id,
     activeGameDoc?.movesCount,
     activeGameDoc?.status,
+    activeGameDoc?.fen,
+    activeGameDoc?.isBotGame,
+    activeGameDoc?.botId,
     activeMovesState.gameId,
-    activeMovesState.moves.length,
+    activeMovesState.moves,
   ]);
 
   // Audio FX for moves, game end, and opponent chat messages
@@ -839,6 +1021,10 @@ export function ChessApp() {
   useEffect(() => {
     authUserRef.current = authUser;
   }, [authUser]);
+
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
 
   useEffect(() => {
     latestGameRef.current = activeGame;
@@ -1112,9 +1298,9 @@ export function ChessApp() {
     }
     if (authUser && profile) {
       setProfile((prev) => (prev ? { ...prev, lang: opt.lang, country: opt.country } : prev));
-      void updateUserLocale(authUser.uid, opt.lang, opt.country).catch((err: Error) =>
-        setRuntimeFatalError(err)
-      );
+      void updateUserLocale(authUser.uid, opt.lang, opt.country).catch((err: Error) => {
+        console.warn('[BioChess][Locale] Failed to sync locale preference:', err);
+      });
     }
   }
 
@@ -1182,101 +1368,170 @@ export function ChessApp() {
     soundFX.setMuted(next);
   }
 
-  const flushMoveQueue = useCallback(async () => {
-    if (isFlushingQueueRef.current) return;
+  const flushMoveQueue = useCallback(() => {
+    if (flushPromiseRef.current) return flushPromiseRef.current;
+    if (isFlushingQueueRef.current) return Promise.resolve();
+
     isFlushingQueueRef.current = true;
     setIsSubmittingMove(true);
 
-    try {
-      while (pendingCommitQueueRef.current.length > 0) {
-        const item = pendingCommitQueueRef.current[0];
-        const currentUser = authUserRef.current;
-        const docSnap = activeGameDocRef.current;
-        const movesSnap = activeMovesStateRef.current;
+    const runFlush = (async () => {
+      try {
+        while (pendingCommitQueueRef.current.length > 0) {
+          const item = pendingCommitQueueRef.current[0];
+          const currentUser = authUserRef.current;
+          const docSnap = activeGameDocRef.current;
+          const movesSnap = activeMovesStateRef.current;
 
-        if (!currentUser || !docSnap || docSnap.id !== item.gameId) {
-          pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
-            (q) => q.gameId !== item.gameId
-          );
-          optimisticMovesRef.current = optimisticMovesRef.current.filter(
-            (q) => q.gameId !== item.gameId
-          );
-          setOptimisticMoves([...optimisticMovesRef.current]);
-          continue;
-        }
-
-        const baseMoves =
-          movesSnap.gameId === docSnap.id
-            ? movesSnap.moves.slice(0, docSnap.movesCount)
-            : [];
-        let commitGame = assembleGameState(docSnap, baseMoves, []);
-        let expectedMovesCount = docSnap.movesCount;
-
-        const cachedFlush = lastCommittedInFlushRef.current;
-        if (
-          cachedFlush &&
-          cachedFlush.gameId === item.gameId &&
-          cachedFlush.movesCount > expectedMovesCount
-        ) {
-          commitGame = {
-            ...commitGame,
-            fen: cachedFlush.fen,
-            pgn: cachedFlush.pgn,
-            turn: cachedFlush.turn,
-            moves: cachedFlush.moves,
-            status: cachedFlush.status,
-            whiteTimeMs: cachedFlush.whiteTimeMs,
-            blackTimeMs: cachedFlush.blackTimeMs,
-          };
-          expectedMovesCount = cachedFlush.movesCount;
-        }
-
-        if (commitGame.status !== 'active') {
-          pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
-            (q) => q.gameId !== item.gameId
-          );
-          optimisticMovesRef.current = optimisticMovesRef.current.filter(
-            (q) => q.gameId !== item.gameId
-          );
-          setOptimisticMoves([...optimisticMovesRef.current]);
-          continue;
-        }
-
-        let liveWhiteMs = commitGame.whiteTimeMs;
-        let liveBlackMs = commitGame.blackTimeMs;
-        const isDummyMode = Boolean(commitGame.isBotGame && commitGame.botId === 'dummy');
-        if (
-          !isDummyMode &&
-          commitGame.timeControl !== 'unlimited' &&
-          expectedMovesCount >= 1 &&
-          commitGame.lastMoveAt > 0
-        ) {
-          const moveInstantMs = item.move.timestamp > 0 ? item.move.timestamp : Date.now();
-          const syncedNow = moveInstantMs + clockOffsetMsRef.current;
-          const elapsed = Math.max(0, syncedNow - commitGame.lastMoveAt);
-          if (commitGame.turn === 'w') {
-            liveWhiteMs = Math.max(0, commitGame.whiteTimeMs - elapsed);
-          } else {
-            liveBlackMs = Math.max(0, commitGame.blackTimeMs - elapsed);
+          if (!currentUser || !docSnap || docSnap.id !== item.gameId) {
+            pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
+              (q) => q.gameId !== item.gameId
+            );
+            optimisticMovesRef.current = optimisticMovesRef.current.filter(
+              (q) => q.gameId !== item.gameId
+            );
+            setOptimisticMoves([...optimisticMovesRef.current]);
+            continue;
           }
-        }
 
-        try {
-          const res = await submitMoveToFirestore({
-            game: commitGame,
-            uid: currentUser.uid,
-            from: item.from,
-            to: item.to,
-            promotion: item.promotion,
-            liveWhiteMs,
-            liveBlackMs,
-            expectedMovesCount,
-            lang: activeLangRef.current,
-          });
+          const safeDocMovesCount =
+            typeof docSnap.movesCount === 'number' && Number.isFinite(docSnap.movesCount)
+              ? Math.max(0, Math.round(docSnap.movesCount))
+              : 0;
+          const baseMoves =
+            movesSnap.gameId === docSnap.id && Array.isArray(movesSnap.moves)
+              ? movesSnap.moves.slice(0, safeDocMovesCount)
+              : [];
+          let commitGame = assembleGameState(docSnap, baseMoves, []);
+          let expectedMovesCount = safeDocMovesCount;
+          const isDummyMode = Boolean(commitGame.isBotGame && commitGame.botId === 'dummy');
+          const isBranchItem = isDummyMode && item.branchFromPly !== undefined;
 
-          pendingCommitQueueRef.current.shift();
+          if (isBranchItem) {
+            lastCommittedInFlushRef.current = null;
+          } else {
+            const cachedFlush = lastCommittedInFlushRef.current;
+            if (
+              cachedFlush &&
+              cachedFlush.gameId === item.gameId &&
+              (cachedFlush.movesCount > expectedMovesCount ||
+                (cachedFlush.isFromBranch &&
+                  cachedFlush.movesCount < expectedMovesCount &&
+                  cachedFlush.fen !== docSnap.fen))
+            ) {
+              commitGame = {
+                ...commitGame,
+                fen: cachedFlush.fen,
+                pgn: cachedFlush.pgn,
+                turn: cachedFlush.turn,
+                moves: cachedFlush.moves,
+                status: cachedFlush.status,
+                whiteTimeMs: cachedFlush.whiteTimeMs,
+                blackTimeMs: cachedFlush.blackTimeMs,
+              };
+              expectedMovesCount = cachedFlush.movesCount;
+            }
+          }
 
-          if (!res.ok) {
+          const canCommitBranchEndedDummy =
+            isBranchItem &&
+            (commitGame.status === 'checkmate' ||
+              commitGame.status === 'stalemate' ||
+              commitGame.status === 'draw');
+
+          if (commitGame.status !== 'active' && !canCommitBranchEndedDummy) {
+            pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
+              (q) => q.gameId !== item.gameId
+            );
+            optimisticMovesRef.current = optimisticMovesRef.current.filter(
+              (q) => q.gameId !== item.gameId
+            );
+            setOptimisticMoves([...optimisticMovesRef.current]);
+            continue;
+          }
+
+          let liveWhiteMs = commitGame.whiteTimeMs;
+          let liveBlackMs = commitGame.blackTimeMs;
+          if (
+            !isDummyMode &&
+            commitGame.timeControl !== 'unlimited' &&
+            expectedMovesCount >= 1 &&
+            commitGame.lastMoveAt > 0
+          ) {
+            const moveInstantMs = item.move.timestamp > 0 ? item.move.timestamp : Date.now();
+            const syncedNow = moveInstantMs + clockOffsetMsRef.current;
+            const elapsed = Math.max(0, syncedNow - commitGame.lastMoveAt);
+            if (commitGame.turn === 'w') {
+              liveWhiteMs = Math.max(0, commitGame.whiteTimeMs - elapsed);
+            } else {
+              liveBlackMs = Math.max(0, commitGame.blackTimeMs - elapsed);
+            }
+          }
+
+          try {
+            const res = await submitMoveToFirestore({
+              game: commitGame,
+              uid: currentUser.uid,
+              from: item.from,
+              to: item.to,
+              promotion: item.promotion,
+              liveWhiteMs,
+              liveBlackMs,
+              expectedMovesCount,
+              branchFromPly: isBranchItem ? item.branchFromPly : undefined,
+              lang: activeLangRef.current,
+            });
+
+            pendingCommitQueueRef.current.shift();
+
+            if (!res.ok) {
+              lastLocallyPlayedMoveRef.current = null;
+              if (lastCommittedInFlushRef.current?.gameId === item.gameId) {
+                lastCommittedInFlushRef.current = null;
+              }
+              pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
+                (q) => q.gameId !== item.gameId
+              );
+              optimisticMovesRef.current = optimisticMovesRef.current.filter(
+                (q) => q.gameId !== item.gameId || q.ply < item.ply
+              );
+              setOptimisticMoves([...optimisticMovesRef.current]);
+              setGameError(res.error);
+              setTimeout(() => setGameError(null), 3500);
+              break;
+            }
+
+            const nextCachedMoves = isBranchItem
+              ? [
+                  ...commitGame.moves.slice(0, item.branchFromPly!),
+                  { ...item.move, quality: res.quality },
+                ]
+              : [...commitGame.moves, { ...item.move, quality: res.quality }];
+
+            lastCommittedInFlushRef.current = {
+              gameId: item.gameId,
+              movesCount: item.ply,
+              isFromBranch: isBranchItem,
+              fen: item.fen,
+              pgn: item.pgn,
+              turn: item.turn,
+              moves: nextCachedMoves,
+              status: res.nextStatus,
+              whiteTimeMs: liveWhiteMs,
+              blackTimeMs: liveBlackMs,
+            };
+
+            if (commitGame.isBotGame) {
+              humanMoveMetaRef.current = {
+                gameId: item.gameId,
+                ply: item.ply,
+                quality: res.quality,
+                captured: res.captured,
+                inCheck: res.inCheck,
+              };
+            }
+          } catch (err) {
+            pendingCommitQueueRef.current.shift();
             lastLocallyPlayedMoveRef.current = null;
             if (lastCommittedInFlushRef.current?.gameId === item.gameId) {
               lastCommittedInFlushRef.current = null;
@@ -1288,80 +1543,97 @@ export function ChessApp() {
               (q) => q.gameId !== item.gameId || q.ply < item.ply
             );
             setOptimisticMoves([...optimisticMovesRef.current]);
-            setGameError(res.error);
+            console.error('Move submission warning:', err);
+            setGameError(getUiDict(activeLangRef.current).errMoveServer);
             setTimeout(() => setGameError(null), 3500);
             break;
           }
-
-          lastCommittedInFlushRef.current = {
-            gameId: item.gameId,
-            movesCount: item.ply,
-            fen: item.fen,
-            pgn: item.pgn,
-            turn: item.turn,
-            moves: [...commitGame.moves, { ...item.move, quality: res.quality }],
-            status: res.nextStatus,
-            whiteTimeMs: liveWhiteMs,
-            blackTimeMs: liveBlackMs,
-          };
-
-          if (commitGame.isBotGame) {
-            humanMoveMetaRef.current = {
-              gameId: item.gameId,
-              ply: item.ply,
-              quality: res.quality,
-              captured: res.captured,
-              inCheck: res.inCheck,
-            };
-          }
-        } catch (err) {
-          pendingCommitQueueRef.current.shift();
-          lastLocallyPlayedMoveRef.current = null;
-          if (lastCommittedInFlushRef.current?.gameId === item.gameId) {
-            lastCommittedInFlushRef.current = null;
-          }
-          pendingCommitQueueRef.current = pendingCommitQueueRef.current.filter(
-            (q) => q.gameId !== item.gameId
-          );
-          optimisticMovesRef.current = optimisticMovesRef.current.filter(
-            (q) => q.gameId !== item.gameId || q.ply < item.ply
-          );
-          setOptimisticMoves([...optimisticMovesRef.current]);
-          console.error('Move submission warning:', err);
-          setGameError(getUiDict(activeLangRef.current).errMoveServer);
-          setTimeout(() => setGameError(null), 3500);
-          break;
         }
+      } finally {
+        isFlushingQueueRef.current = false;
+        flushPromiseRef.current = null;
+        setIsSubmittingMove(pendingCommitQueueRef.current.length > 0);
       }
-    } finally {
-      isFlushingQueueRef.current = false;
-      setIsSubmittingMove(pendingCommitQueueRef.current.length > 0);
-    }
+    })();
+
+    flushPromiseRef.current = runFlush;
+    return runFlush;
   }, []);
 
+  const waitForActiveMoveQueueDrain = useCallback(
+    async (targetGameId: string) => {
+      if (!targetGameId) return;
+      for (let pass = 0; pass < 16; pass++) {
+        if (flushPromiseRef.current) {
+          await flushPromiseRef.current;
+        }
+        const hasPending = pendingCommitQueueRef.current.some((q) => q.gameId === targetGameId);
+        if (!hasPending) break;
+        await flushMoveQueue();
+      }
+    },
+    [flushMoveQueue]
+  );
+
   const handlePlayerMove = useCallback(
-    (from: string, to: string, promotion?: 'q' | 'r' | 'b' | 'n') => {
+    (
+      from: string,
+      to: string,
+      promotion?: 'q' | 'r' | 'b' | 'n',
+      branchFromPly?: number
+    ) => {
       const currentUser = authUserRef.current;
       const docSnap = activeGameDocRef.current;
       const movesSnap = activeMovesStateRef.current;
-      if (!currentUser || !docSnap || docSnap.status !== 'active') return;
+      if (!currentUser || !docSnap) return;
 
       const gameId = docSnap.id;
+      const isDummyGame = Boolean(docSnap.isBotGame && docSnap.botId === 'dummy');
+      const committedMoves =
+        movesSnap.gameId === gameId ? movesSnap.moves.slice(0, docSnap.movesCount) : [];
       const existingQueued = optimisticMovesRef.current.filter((q) => q.gameId === gameId);
-      if (existingQueued.some((q) => q.isGameOver)) {
-        return;
+
+      // Build current displayed move timeline to support Dummy rewind/edit
+      let displayedBaseMoves: GameMove[] = committedMoves;
+      let lastBranchIdx = -1;
+      for (let i = existingQueued.length - 1; i >= 0; i--) {
+        if (existingQueued[i].branchFromPly !== undefined) {
+          lastBranchIdx = i;
+          break;
+        }
+      }
+      if (lastBranchIdx >= 0) {
+        const bStart = existingQueued[lastBranchIdx].branchFromPly!;
+        const bTail = existingQueued.slice(lastBranchIdx);
+        displayedBaseMoves = [...committedMoves.slice(0, bStart), ...bTail.map((q) => q.move)];
+      } else {
+        const unseenQueued = existingQueued.filter((q) => q.ply > committedMoves.length);
+        if (unseenQueued.length > 0) {
+          displayedBaseMoves = [...committedMoves, ...unseenQueued.map((q) => q.move)];
+        }
       }
 
-      const committedCount = docSnap.movesCount;
-      const pendingAhead = existingQueued.filter((q) => q.ply > docSnap.movesCount);
-      const latestAhead =
-        pendingAhead.length > 0 ? pendingAhead[pendingAhead.length - 1] : null;
+      const effectivePlyBase = Math.max(docSnap.movesCount, displayedBaseMoves.length);
+      const safeBranchTarget =
+        isDummyGame &&
+        typeof branchFromPly === 'number' &&
+        Number.isFinite(branchFromPly) &&
+        branchFromPly >= 0 &&
+        branchFromPly < effectivePlyBase
+          ? Math.round(branchFromPly)
+          : undefined;
+      const isActualBranch = safeBranchTarget !== undefined;
 
-      const effectiveFen = latestAhead ? latestAhead.fen : docSnap.fen;
-      const effectivePlyBase = Math.max(
-        committedCount,
-        latestAhead ? latestAhead.ply : 0
-      );
+      const canEditEndedDummy =
+        isActualBranch &&
+        (docSnap.status === 'checkmate' ||
+          docSnap.status === 'stalemate' ||
+          docSnap.status === 'draw');
+
+      if (docSnap.status !== 'active' && !canEditEndedDummy) return;
+      if (!isActualBranch && existingQueued.some((q) => q.isGameOver)) {
+        return;
+      }
 
       soundFX.unlock();
 
@@ -1369,20 +1641,37 @@ export function ChessApp() {
       let movingColor: PieceColor;
       let previewRes: ReturnType<Chess['move']>;
       try {
-        const committedMoves = movesSnap.gameId === gameId ? movesSnap.moves : [];
-        const baseChess = buildChessWithHistory({
-          fen: docSnap.fen,
-          pgn: docSnap.pgn,
-          moves: committedMoves,
-        });
-        for (const q of pendingAhead) {
-          baseChess.move({
-            from: q.from,
-            to: q.to,
-            ...(q.promotion ? { promotion: q.promotion } : {}),
+        if (isActualBranch) {
+          const sliceMoves = displayedBaseMoves.slice(0, safeBranchTarget);
+          const sliceFen =
+            safeBranchTarget === 0
+              ? 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+              : sliceMoves[safeBranchTarget - 1]?.fen || docSnap.fen;
+          previewChess = buildChessWithHistory({
+            fen: sliceFen,
+            pgn: '',
+            moves: sliceMoves,
           });
+        } else {
+          const pendingAhead = existingQueued.filter((q) => q.ply > docSnap.movesCount);
+          const latestAhead =
+            pendingAhead.length > 0 ? pendingAhead[pendingAhead.length - 1] : null;
+          const effectiveFen = latestAhead ? latestAhead.fen : docSnap.fen;
+          const baseChess = buildChessWithHistory({
+            fen: docSnap.fen,
+            pgn: docSnap.pgn,
+            moves: committedMoves,
+          });
+          for (const q of pendingAhead) {
+            baseChess.move({
+              from: q.from,
+              to: q.to,
+              ...(q.promotion ? { promotion: q.promotion } : {}),
+            });
+          }
+          previewChess = baseChess.fen() === effectiveFen ? baseChess : new Chess(effectiveFen);
         }
-        previewChess = baseChess.fen() === effectiveFen ? baseChess : new Chess(effectiveFen);
+
         movingColor = previewChess.turn();
         const fromPiece = previewChess.get(from as Square);
         const isPawnPromotion =
@@ -1399,7 +1688,7 @@ export function ChessApp() {
       }
       if (!previewRes) return;
 
-      const nextPly = effectivePlyBase + 1;
+      const nextPly = (isActualBranch ? safeBranchTarget : effectivePlyBase) + 1;
 
       if (!docSnap.isBotGame) {
         const myColor: PieceColor | null =
@@ -1414,8 +1703,9 @@ export function ChessApp() {
       }
 
       if (
-        optimisticMovesRef.current.some((q) => q.gameId === gameId && q.ply === nextPly) ||
-        pendingCommitQueueRef.current.some((q) => q.gameId === gameId && q.ply === nextPly)
+        !isActualBranch &&
+        (optimisticMovesRef.current.some((q) => q.gameId === gameId && q.ply === nextPly) ||
+          pendingCommitQueueRef.current.some((q) => q.gameId === gameId && q.ply === nextPly))
       ) {
         return;
       }
@@ -1437,31 +1727,70 @@ export function ChessApp() {
         soundFX.playMove();
       }
 
+      let safePgn = '';
+      try {
+        safePgn = previewChess.pgn();
+      } catch {
+        safePgn = '';
+      }
+
+      const movedPieceRecord: GameMove = {
+        san: previewRes.san,
+        from: previewRes.from,
+        to: previewRes.to,
+        fen: previewChess.fen(),
+        color: movingColor,
+        captured: previewRes.captured,
+        promotion: previewRes.promotion,
+        timestamp: Date.now(),
+      };
+      if (!safePgn) {
+        safePgn = buildSafePgnFromMoves([...displayedBaseMoves.slice(0, nextPly - 1), movedPieceRecord]);
+      }
+
       const entry: QueuedMoveEntry = {
         id: `${gameId}_${nextPly}_${Date.now()}`,
         gameId,
         ply: nextPly,
+        ...(isActualBranch ? { branchFromPly: safeBranchTarget } : {}),
         from,
         to,
         promotion: (previewRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined) || promotion,
         fen: previewChess.fen(),
-        pgn: previewChess.pgn(),
+        pgn: safePgn,
         turn: previewChess.turn(),
-        move: {
-          san: previewRes.san,
-          from: previewRes.from,
-          to: previewRes.to,
-          fen: previewChess.fen(),
-          color: movingColor,
-          captured: previewRes.captured,
-          promotion: previewRes.promotion,
-          timestamp: Date.now(),
-        },
+        move: movedPieceRecord,
         isGameOver: isOver,
       };
 
-      optimisticMovesRef.current = [...optimisticMovesRef.current, entry];
-      pendingCommitQueueRef.current = [...pendingCommitQueueRef.current, entry];
+      if (isActualBranch) {
+        // Keep only moves prior to safeBranchTarget (and any currently in-flight queue head)
+        optimisticMovesRef.current = [
+          ...optimisticMovesRef.current.filter(
+            (q) => q.gameId !== gameId || q.ply <= safeBranchTarget
+          ),
+          entry,
+        ];
+        if (isFlushingQueueRef.current && pendingCommitQueueRef.current.length > 0) {
+          pendingCommitQueueRef.current = [
+            pendingCommitQueueRef.current[0],
+            ...pendingCommitQueueRef.current
+              .slice(1)
+              .filter((q) => q.gameId !== gameId || q.ply <= safeBranchTarget),
+            entry,
+          ];
+        } else {
+          pendingCommitQueueRef.current = [
+            ...pendingCommitQueueRef.current.filter(
+              (q) => q.gameId !== gameId || q.ply <= safeBranchTarget
+            ),
+            entry,
+          ];
+        }
+      } else {
+        optimisticMovesRef.current = [...optimisticMovesRef.current, entry];
+        pendingCommitQueueRef.current = [...pendingCommitQueueRef.current, entry];
+      }
       setOptimisticMoves(optimisticMovesRef.current);
       setIsSubmittingMove(true);
 
@@ -1470,9 +1799,305 @@ export function ChessApp() {
     [flushMoveQueue]
   );
 
+  const showTransientGameError = useCallback((message: string, durationMs = 4500) => {
+    setGameError(message);
+    setTimeout(() => {
+      setGameError((prev) => (prev === message ? null : prev));
+    }, durationMs);
+  }, []);
+
+  const buildSafeReviewGameSnapshot = useCallback(
+    (sourceGame: GameState | null | undefined, fallbackUsername: string): GameState | null => {
+      if (!sourceGame || !sourceGame.id) return null;
+      const safeMoves = Array.isArray(sourceGame.moves)
+        ? sourceGame.moves.filter(
+            (m): m is GameMove => Boolean(m && typeof m.from === 'string' && typeof m.to === 'string')
+          )
+        : [];
+      const safePgn = buildSafePgnFromMoves(safeMoves, sourceGame.pgn);
+      const safeWhite = sourceGame.white ?? {
+        uid: 'white',
+        username: fallbackUsername || 'White',
+        elo: 300,
+        isBot: false,
+      };
+      const safeBlack = sourceGame.black ?? {
+        uid: 'black',
+        username: 'Black',
+        elo: 300,
+        isBot: sourceGame.isBotGame,
+        botId: sourceGame.botId,
+      };
+      return {
+        ...sourceGame,
+        white: {
+          ...safeWhite,
+          username: (safeWhite.username || fallbackUsername || 'White').trim(),
+        },
+        black: {
+          ...safeBlack,
+          username: (safeBlack.username || 'Black').trim(),
+        },
+        fen:
+          typeof sourceGame.fen === 'string' && sourceGame.fen.trim()
+            ? sourceGame.fen
+            : 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+        pgn: safePgn,
+        moves: safeMoves,
+        chat: Array.isArray(sourceGame.chat) ? sourceGame.chat : [],
+      };
+    },
+    []
+  );
+
+  const handleResignActiveGame = useCallback(async () => {
+    const currentUser = authUserRef.current;
+    const curProfile = profileRef.current;
+    const initialGame = latestGameRef.current;
+    const initialDoc = activeGameDocRef.current;
+    if (!currentUser || !initialGame?.id) return;
+
+    const targetGameId = initialGame.id;
+    if (resignInFlightGameIdRef.current === targetGameId) return;
+    if (!initialDoc || initialDoc.id !== targetGameId) return;
+
+    resignInFlightGameIdRef.current = targetGameId;
+    setIsResignSubmitting(true);
+    setGameError(null);
+
+    try {
+      await waitForActiveMoveQueueDrain(targetGameId);
+
+      const resolvedDoc = activeGameDocRef.current;
+      const resolvedGame = latestGameRef.current;
+      if (!resolvedDoc || resolvedDoc.id !== targetGameId || !resolvedGame || resolvedGame.id !== targetGameId) {
+        return;
+      }
+
+      const cachedEnd = lastCommittedInFlushRef.current;
+      if (
+        cachedEnd &&
+        cachedEnd.gameId === targetGameId &&
+        cachedEnd.status !== 'active'
+      ) {
+        return;
+      }
+
+      if (resolvedGame.status !== 'active' || resolvedDoc.status !== 'active') {
+        return;
+      }
+
+      const myColor: PieceColor =
+        !resolvedDoc.whiteIsBot && resolvedDoc.whiteUid === currentUser.uid
+          ? 'w'
+          : !resolvedDoc.blackIsBot && resolvedDoc.blackUid === currentUser.uid
+            ? 'b'
+            : !resolvedGame.white?.isBot && resolvedGame.white?.uid === currentUser.uid
+              ? 'w'
+              : 'b';
+      const actorName =
+        curProfile?.username ||
+        (myColor === 'w' ? resolvedGame.white?.username : resolvedGame.black?.username) ||
+        'Player';
+
+      await resignGameInFirestore(
+        resolvedGame,
+        myColor,
+        actorName,
+        currentUser.uid,
+        activeLangRef.current
+      );
+    } catch (err) {
+      console.error('[BioChess][Resign] Failed to finish/resign game:', err);
+      const curDict = getUiDict(activeLangRef.current);
+      const code = classifyMoveFirestoreError(err);
+      const msg =
+        code === 'connection'
+          ? curDict.errMoveConnection
+          : code === 'sync_error'
+            ? curDict.errMoveSync
+            : curDict.errMoveServer;
+      showTransientGameError(msg);
+    } finally {
+      if (resignInFlightGameIdRef.current === targetGameId) {
+        resignInFlightGameIdRef.current = null;
+      }
+      setIsResignSubmitting(false);
+    }
+  }, [waitForActiveMoveQueueDrain, showTransientGameError]);
+
+  const resolveLatestSnapshotWithFlush = useCallback(
+    (targetGameId: string, fallbackUsername: string): GameState | null => {
+      const baseSnapshot = buildSafeReviewGameSnapshot(
+        latestGameRef.current,
+        fallbackUsername
+      );
+      if (!baseSnapshot || baseSnapshot.id !== targetGameId) return baseSnapshot;
+
+      const flushed = lastCommittedInFlushRef.current;
+      if (
+        flushed &&
+        flushed.gameId === targetGameId &&
+        flushed.moves.length > baseSnapshot.moves.length
+      ) {
+        return buildSafeReviewGameSnapshot(
+          {
+            ...baseSnapshot,
+            fen: flushed.fen || baseSnapshot.fen,
+            pgn: flushed.pgn || baseSnapshot.pgn,
+            turn: flushed.turn || baseSnapshot.turn,
+            moves: flushed.moves,
+          },
+          fallbackUsername
+        );
+      }
+      return baseSnapshot;
+    },
+    [buildSafeReviewGameSnapshot]
+  );
+
+  const handleOpenCoachStudio = useCallback(async () => {
+    const curProfile = profileRef.current;
+    const preSnapshot = buildSafeReviewGameSnapshot(
+      latestGameRef.current,
+      curProfile?.username || ''
+    );
+    if (!preSnapshot) return;
+
+    const targetGameId = preSnapshot.id;
+    const hasPending =
+      isFlushingQueueRef.current ||
+      pendingCommitQueueRef.current.some((q) => q.gameId === targetGameId);
+    if (hasPending) {
+      try {
+        await waitForActiveMoveQueueDrain(targetGameId);
+      } catch {
+        // continue with preSnapshot fallback
+      }
+    }
+
+    const postSnapshot =
+      resolveLatestSnapshotWithFlush(targetGameId, curProfile?.username || '') ||
+      preSnapshot;
+    setCoachTargetGame(postSnapshot);
+    setCoachTargetPgn(null);
+    setCoachSessionKey((k) => k + 1);
+    viewModeRef.current = 'coach';
+    setViewMode('coach');
+  }, [buildSafeReviewGameSnapshot, resolveLatestSnapshotWithFlush, waitForActiveMoveQueueDrain]);
+
+  const handleFinishAndReviewDummy = useCallback(async () => {
+    const currentUser = authUserRef.current;
+    const curProfile = profileRef.current;
+    const initialGame = latestGameRef.current;
+    const initialDoc = activeGameDocRef.current;
+    if (!currentUser || !initialGame?.id) return;
+
+    const targetGameId = initialGame.id;
+    if (resignInFlightGameIdRef.current === targetGameId) return;
+
+    resignInFlightGameIdRef.current = targetGameId;
+    setIsResignSubmitting(true);
+    setGameError(null);
+
+    try {
+      try {
+        await waitForActiveMoveQueueDrain(targetGameId);
+      } catch {
+        // proceed with latest available snapshot
+      }
+
+      const preResignSnapshot = resolveLatestSnapshotWithFlush(
+        targetGameId,
+        curProfile?.username || ''
+      );
+
+      const resolvedDoc = activeGameDocRef.current;
+      const resolvedGame = latestGameRef.current;
+      const isDummyTarget = Boolean(
+        (resolvedDoc && resolvedDoc.isBotGame && resolvedDoc.botId === 'dummy') ||
+          (resolvedGame && resolvedGame.isBotGame && resolvedGame.botId === 'dummy')
+      );
+
+      let resignFailed = false;
+      if (
+        resolvedDoc &&
+        resolvedDoc.id === targetGameId &&
+        resolvedGame &&
+        resolvedGame.id === targetGameId &&
+        resolvedDoc.status === 'active' &&
+        resolvedGame.status === 'active'
+      ) {
+        const myColor: PieceColor =
+          !resolvedDoc.whiteIsBot && resolvedDoc.whiteUid === currentUser.uid
+            ? 'w'
+            : !resolvedDoc.blackIsBot && resolvedDoc.blackUid === currentUser.uid
+              ? 'b'
+              : !resolvedGame.white?.isBot && resolvedGame.white?.uid === currentUser.uid
+                ? 'w'
+                : 'b';
+        const actorName =
+          curProfile?.username ||
+          (myColor === 'w' ? resolvedGame.white?.username : resolvedGame.black?.username) ||
+          'Player';
+
+        try {
+          await resignGameInFirestore(
+            resolvedGame,
+            myColor,
+            actorName,
+            currentUser.uid,
+            activeLangRef.current
+          );
+        } catch (err) {
+          resignFailed = true;
+          console.error('[BioChess][FinishAndReview] Failed finishing game in Firestore:', err);
+          const hasReviewableMoves = Boolean(preResignSnapshot && preResignSnapshot.moves.length > 0);
+          if (!isDummyTarget || !hasReviewableMoves) {
+            const curDict = getUiDict(activeLangRef.current);
+            const code = classifyMoveFirestoreError(err);
+            const msg =
+              code === 'connection'
+                ? curDict.errMoveConnection
+                : code === 'sync_error'
+                  ? curDict.errMoveSync
+                  : curDict.errMoveServer;
+            showTransientGameError(msg);
+          }
+        }
+      }
+
+      const finalSnapshot =
+        resolveLatestSnapshotWithFlush(targetGameId, curProfile?.username || '') ||
+        preResignSnapshot;
+
+      if (finalSnapshot && finalSnapshot.moves.length > 0) {
+        const normalizedReviewGame: GameState =
+          finalSnapshot.status === 'active' && !resignFailed
+            ? {
+                ...finalSnapshot,
+                status: 'resigned',
+              }
+            : finalSnapshot;
+        setCoachTargetGame(normalizedReviewGame);
+        setCoachTargetPgn(null);
+        setCoachSessionKey((k) => k + 1);
+        viewModeRef.current = 'coach';
+        setViewMode('coach');
+      }
+    } finally {
+      if (resignInFlightGameIdRef.current === targetGameId) {
+        resignInFlightGameIdRef.current = null;
+      }
+      setIsResignSubmitting(false);
+    }
+  }, [resolveLatestSnapshotWithFlush, showTransientGameError, waitForActiveMoveQueueDrain]);
+
   const needsUsernameChoice = Boolean(authReady && authUser && profileLoaded && !profile);
 
   function navigateToLobbyTab(tab?: LobbyTab) {
+    workspaceModeRef.current = 'match';
+    setWorkspaceMode('match');
     if (!activeGame || activeGame.status !== 'active') {
       const staleGameId = activeGameIdRef.current;
       activeGameIdRef.current = null;
@@ -1528,7 +2153,7 @@ export function ChessApp() {
 
           {/* Zone 2: Clean Chess.com-style single-line navigation links */}
           {profile && (
-            <nav className="hidden md:flex items-center gap-5 text-sm font-bold text-[#BABABA]">
+            <nav className="hidden md:flex items-center gap-4 lg:gap-5 text-sm font-bold text-[#BABABA]">
               <button
                 type="button"
                 onClick={() => navigateToLobbyTab('challenge')}
@@ -1548,6 +2173,18 @@ export function ChessApp() {
               >
                 <Bot className="w-4 h-4 text-[#81B64C]" />
                 <span>{dict.navBots}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('puzzles')}
+                className={`inline-flex items-center gap-1.5 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+                  viewMode === 'puzzles' || (viewMode === 'game' && workspaceMode === 'puzzle')
+                    ? 'text-white'
+                    : ''
+                }`}
+              >
+                <Puzzle className="w-4 h-4 text-[#81B64C]" />
+                <span>{dict.navPuzzle}</span>
               </button>
               <button
                 type="button"
@@ -1587,9 +2224,9 @@ export function ChessApp() {
             </nav>
           )}
 
-          {/* Zone 3 (Desktop): Style selector + Language selector + 1 primary user action */}
+          {/* Zone 3 (Desktop): Install Game + Style selector + Language selector + 1 primary user action */}
           <div className="hidden md:flex items-center gap-2 shrink-0">
-            <PWAInstallButton dict={dict} />
+            <PWAInstallButton dict={dict} variant="desktop" />
             <BoardStylePicker label={dict.navStyle} lang={activeLang} />
             <LanguagePicker
               lang={activeLang}
@@ -1599,10 +2236,14 @@ export function ChessApp() {
               variant="compact"
             />
             {profile ? (
-              activeGame && activeGame.status === 'active' && viewMode !== 'game' ? (
+              activeGame && activeGame.status === 'active' && (viewMode !== 'game' || workspaceMode === 'puzzle') ? (
                 <button
                   type="button"
-                  onClick={() => setViewMode('game')}
+                  onClick={() => {
+                    workspaceModeRef.current = 'match';
+                    setWorkspaceMode('match');
+                    setViewMode('game');
+                  }}
                   className="px-3.5 py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-xs font-bold border-b-2 border-[#5D8A32] whitespace-nowrap shrink-0"
                 >
                   {dict.backToGame}
@@ -1632,13 +2273,18 @@ export function ChessApp() {
             )}
           </div>
 
-          {/* Zone 3 (Mobile): Clean top-bar status only; interactive Style/Language/Logout live in thumb-zone bottom dock */}
+          {/* Zone 3 (Mobile): Install Game + top-bar status; Style/Language/Logout live in thumb-zone bottom dock */}
           <div className="flex md:hidden items-center gap-1.5 shrink-0">
+            <PWAInstallButton dict={dict} variant="mobile-top" />
             {profile ? (
-              activeGame && activeGame.status === 'active' && viewMode !== 'game' ? (
+              activeGame && activeGame.status === 'active' && (viewMode !== 'game' || workspaceMode === 'puzzle') ? (
                 <button
                   type="button"
-                  onClick={() => setViewMode('game')}
+                  onClick={() => {
+                    workspaceModeRef.current = 'match';
+                    setWorkspaceMode('match');
+                    setViewMode('game');
+                  }}
                   className="px-2.5 py-1 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-[11px] font-bold border-b-2 border-[#5D8A32] whitespace-nowrap shrink-0"
                 >
                   {dict.backToGame}
@@ -1651,17 +2297,14 @@ export function ChessApp() {
                     </span>
                   )}
                   <ChessTitleBadge elo={profile.elo} size="xs" />
-                  <span className="max-w-[110px] truncate">{profile.username}</span>
+                  <span className="max-w-[90px] truncate">{profile.username}</span>
                   <span className="text-[#81B64C] font-mono-tabular">{profile.elo}</span>
                 </span>
               )
             ) : (
-              <>
-                <PWAInstallButton dict={dict} />
-                <span className="text-[11px] font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
-                  {authReady ? dict.ready : dict.connecting}
-                </span>
-              </>
+              <span className="text-[11px] font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
+                {authReady ? dict.ready : dict.connecting}
+              </span>
             )}
           </div>
         </div>
@@ -1693,7 +2336,43 @@ export function ChessApp() {
             onClearError={() => setAuthError(null)}
           />
         ) : viewMode === 'game' ? (
-          activeGame ? (
+          workspaceMode === 'puzzle' && activePuzzle ? (
+            <motion.div
+              key={`puzzle-${activePuzzle.id}`}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.14 }}
+            >
+              <GameWorkspace
+                key={`puzzle-${activePuzzle.id}`}
+                mode="puzzle"
+                puzzle={activePuzzle}
+                myUsername={profile.username}
+                dict={dict}
+                lang={activeLang}
+                muted={muted}
+                onToggleMute={handleToggleMute}
+                isPuzzleSolved={solvedPuzzleIds.has(activePuzzle.id)}
+                onBackToPuzzles={() => {
+                  workspaceModeRef.current = 'match';
+                  setWorkspaceMode('match');
+                  setViewMode('puzzles');
+                }}
+                onNextPuzzle={() => {
+                  const curIdx = DAILY_PUZZLES.findIndex((p) => p.id === activePuzzle.id);
+                  const nextPuzzle =
+                    DAILY_PUZZLES[(curIdx + 1) % DAILY_PUZZLES.length] || DAILY_PUZZLES[0];
+                  if (nextPuzzle) {
+                    setActivePuzzleId(nextPuzzle.id);
+                    workspaceModeRef.current = 'puzzle';
+                    setWorkspaceMode('puzzle');
+                    setViewMode('game');
+                  }
+                }}
+                onPuzzleSolved={handlePuzzleSolved}
+              />
+            </motion.div>
+          ) : activeGame ? (
             <motion.div
               key={`game-${activeGame.id}`}
               initial={{ opacity: 0, y: 4 }}
@@ -1709,6 +2388,7 @@ export function ChessApp() {
               )}
               <GameWorkspace
                 key={activeGame.id}
+                mode="match"
                 game={activeGame}
                 myUid={authUser?.uid}
                 myUsername={profile.username}
@@ -1729,41 +2409,56 @@ export function ChessApp() {
                     profile.username,
                     text,
                     activeLang
-                  ).catch((err: Error) => setRuntimeFatalError(err));
+                  ).catch((err: Error) => {
+                    console.warn('[BioChess][Chat] Send chat warning:', err);
+                    showTransientGameError(dict.errMoveConnection);
+                  });
                 }}
+                resignPending={isResignSubmitting}
                 onResign={() => {
-                  if (!authUser) return;
-                  const myColor: PieceColor =
-                    !activeGame.white.isBot && activeGame.white.uid === authUser.uid ? 'w' : 'b';
-                  void resignGameInFirestore(
-                    activeGame,
-                    myColor,
-                    profile.username,
-                    authUser.uid,
-                    activeLang
-                  ).catch((err: Error) => setRuntimeFatalError(err));
+                  void handleResignActiveGame();
                 }}
                 onOfferDraw={() => {
                   if (!authUser) return;
-                  const myColor: PieceColor =
-                    !activeGame.white.isBot && activeGame.white.uid === authUser.uid ? 'w' : 'b';
-                  void offerDrawInFirestore(
-                    activeGame,
-                    myColor,
-                    profile.username,
-                    authUser.uid,
-                    activeLang
-                  ).catch((err: Error) => setRuntimeFatalError(err));
+                  const targetGame = activeGame;
+                  void waitForActiveMoveQueueDrain(targetGame.id)
+                    .then(() => {
+                      const latest = latestGameRef.current;
+                      if (!latest || latest.id !== targetGame.id || latest.status !== 'active') return;
+                      const myColor: PieceColor =
+                        !latest.white?.isBot && latest.white?.uid === authUser.uid ? 'w' : 'b';
+                      return offerDrawInFirestore(
+                        latest,
+                        myColor,
+                        profile.username,
+                        authUser.uid,
+                        activeLang
+                      );
+                    })
+                    .catch((err: Error) => {
+                      console.warn('[BioChess][Draw] Offer draw warning:', err);
+                      showTransientGameError(dict.errMoveServer);
+                    });
                 }}
                 onRespondDraw={(accept) => {
                   if (!authUser) return;
-                  void respondDrawInFirestore(
-                    activeGame,
-                    accept,
-                    profile.username,
-                    authUser.uid,
-                    activeLang
-                  ).catch((err: Error) => setRuntimeFatalError(err));
+                  const targetGame = activeGame;
+                  void waitForActiveMoveQueueDrain(targetGame.id)
+                    .then(() => {
+                      const latest = latestGameRef.current;
+                      if (!latest || latest.id !== targetGame.id || latest.status !== 'active') return;
+                      return respondDrawInFirestore(
+                        latest,
+                        accept,
+                        profile.username,
+                        authUser.uid,
+                        activeLang
+                      );
+                    })
+                    .catch((err: Error) => {
+                      console.warn('[BioChess][Draw] Respond draw warning:', err);
+                      showTransientGameError(dict.errMoveServer);
+                    });
                 }}
                 rematchPending={isRematchSubmitting}
                 onRematch={() => {
@@ -1811,11 +2506,11 @@ export function ChessApp() {
                     });
                 }}
                 onBackToLobby={() => navigateToLobbyTab()}
+                onFinishAndReview={() => {
+                  void handleFinishAndReviewDummy();
+                }}
                 onOpenCoachStudio={() => {
-                  setCoachTargetGame(activeGame);
-                  setCoachTargetPgn(null);
-                  setCoachSessionKey((k) => k + 1);
-                  setViewMode('coach');
+                  void handleOpenCoachStudio();
                 }}
               />
             </motion.div>
@@ -1848,13 +2543,41 @@ export function ChessApp() {
               savedReviews={savedReviews}
               onSaveReview={(review) => {
                 if (!authUser) return;
-                void saveGameReviewToFirestore(authUser.uid, review).catch((err: Error) =>
-                  setRuntimeFatalError(err)
-                );
+                void saveGameReviewToFirestore(authUser.uid, review).catch((err: Error) => {
+                  console.warn('[BioChess][Review] Save review warning:', err);
+                });
               }}
               onBackToLobby={() => navigateToLobbyTab()}
-              onBackToGame={activeGame ? () => setViewMode('game') : undefined}
+              onBackToGame={
+                activeGame
+                  ? () => {
+                      workspaceModeRef.current = 'match';
+                      setWorkspaceMode('match');
+                      setViewMode('game');
+                    }
+                  : undefined
+              }
               onRequestOpenStats={() => setViewMode('stats')}
+            />
+          </motion.div>
+        ) : viewMode === 'puzzles' ? (
+          <motion.div
+            key="puzzles"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14 }}
+          >
+            <PuzzleLobby
+              dict={dict}
+              lang={activeLang}
+              solvedPuzzleIds={solvedPuzzleIds}
+              onSolvePuzzle={(puzzle) => {
+                setActivePuzzleId(puzzle.id);
+                workspaceModeRef.current = 'puzzle';
+                setWorkspaceMode('puzzle');
+                viewModeRef.current = 'game';
+                setViewMode('game');
+              }}
             />
           </motion.div>
         ) : viewMode === 'stats' ? (
@@ -1923,12 +2646,16 @@ export function ChessApp() {
                   .then((res) => {
                     if (!res.ok) setChallengeError(res.error);
                   })
-                  .catch((err: Error) => setRuntimeFatalError(err));
+                  .catch((err: Error) => {
+                    console.warn('[BioChess][Challenge] Send challenge warning:', err);
+                    setChallengeError(dict.errMoveConnection);
+                  });
               }}
               onCancelChallenge={(challengeId) => {
-                void cancelPendingChallenge(challengeId).catch((err: Error) =>
-                  setRuntimeFatalError(err)
-                );
+                void cancelPendingChallenge(challengeId).catch((err: Error) => {
+                  console.warn('[BioChess][Challenge] Cancel challenge warning:', err);
+                  setChallengeError(dict.errMoveConnection);
+                });
               }}
               onRespondChallenge={(challengeId, accept) => {
                 if (!authUser) return;
@@ -1942,7 +2669,10 @@ export function ChessApp() {
                       soundFX.playChallenge();
                     }
                   })
-                  .catch((err: Error) => setRuntimeFatalError(err));
+                  .catch((err: Error) => {
+                    console.warn('[BioChess][Challenge] Respond challenge warning:', err);
+                    setChallengeError(dict.errMoveConnection);
+                  });
               }}
               onStartBotGame={(
                 botId: BotId,
@@ -1950,6 +2680,7 @@ export function ChessApp() {
                 colorPref: ColorPref
               ) => {
                 if (!authUser) return;
+                setChallengeError(null);
                 void createBotGameInFirestore(
                   profile,
                   authUser.uid,
@@ -1962,7 +2693,10 @@ export function ChessApp() {
                     openGameRoom(gameId);
                     soundFX.playChallenge();
                   })
-                  .catch((err: Error) => setRuntimeFatalError(err));
+                  .catch((err: Error) => {
+                    console.warn('[BioChess][BotGame] Start bot game warning:', err);
+                    setChallengeError(dict.errMoveServer);
+                  });
               }}
             />
           </motion.div>
@@ -1987,7 +2721,7 @@ export function ChessApp() {
                 variant="compact"
                 mobilePlacement="bottom"
               />
-              <PWAInstallButton dict={dict} />
+              <PWAInstallButton dict={dict} variant="mobile-dock" />
             </div>
 
             <button
@@ -2008,7 +2742,7 @@ export function ChessApp() {
             </button>
           </div>
 
-          <nav className="grid grid-cols-5 items-center px-1 py-1 text-[10px] font-bold text-[#BABABA]">
+          <nav className="grid grid-cols-6 items-center px-1 py-1 text-[10px] font-bold text-[#BABABA]">
             <button
               type="button"
               onClick={() => navigateToLobbyTab('challenge')}
@@ -2032,6 +2766,18 @@ export function ChessApp() {
             >
               <Bot className="w-4 h-4 text-[#81B64C] shrink-0" />
               <span className="truncate max-w-full">{dict.navBots}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('puzzles')}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+                viewMode === 'puzzles' || (viewMode === 'game' && workspaceMode === 'puzzle')
+                  ? 'text-white bg-[#302E2B]'
+                  : 'hover:text-white'
+              }`}
+            >
+              <Puzzle className="w-4 h-4 text-[#81B64C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navPuzzle}</span>
             </button>
             <button
               type="button"
@@ -2088,12 +2834,17 @@ export function ChessApp() {
                   soundFX.playChallenge();
                 }
               })
-              .catch((err: Error) => setRuntimeFatalError(err));
+              .catch((err: Error) => {
+                console.warn('[BioChess][Challenge] Toast accept warning:', err);
+                showTransientGameError(dict.errMoveConnection);
+              });
           }}
           onDecline={() => {
             if (!authUser) return;
             void respondToChallenge(incomingChallenges[0].id, false, authUser.uid, activeLang).catch(
-              (err: Error) => setRuntimeFatalError(err)
+              (err: Error) => {
+                console.warn('[BioChess][Challenge] Toast decline warning:', err);
+              }
             );
           }}
         />

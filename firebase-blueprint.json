@@ -678,6 +678,26 @@
         "pgn",
         "createdAtMs"
       ]
+    },
+    "SolvedPuzzleRecord": {
+      "title": "SolvedPuzzleRecord",
+      "description": "Completion record for a daily tactical chess puzzle solved by the player.",
+      "type": "object",
+      "properties": {
+        "puzzleId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "attempts": {
+          "type": "number"
+        },
+        "solvedAtMs": {
+          "type": "number"
+        }
+      },
+      "required": ["puzzleId", "attempts", "solvedAtMs"]
     }
   },
   "firestore": {
@@ -688,6 +708,10 @@
     "/users/{uid}/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/SavedGameReview" },
       "description": "Owner-only analyzed chess game reviews and progress stats."
+    },
+    "/users/{uid}/puzzles/{puzzleId}": {
+      "schema": { "$ref": "#/entities/SolvedPuzzleRecord" },
+      "description": "Owner-only daily tactical puzzle completion records."
     },
     "/usernames/{usernameKey}": {
       "schema": { "$ref": "#/entities/UsernameClaim" },

@@ -6,14 +6,19 @@ import {
   ArrowLeft,
   ArrowUpRight,
   BookOpen,
+  CheckCircle2,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
   ChevronRight,
   Eraser,
+  Eye,
   Flag,
   GraduationCap,
   Handshake,
+  Lightbulb,
+  Loader2,
+  Puzzle,
   RotateCcw,
   RefreshCw,
   Target,
@@ -22,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  DailyPuzzle,
   GameMove,
   GameState,
   MoveQuality,
@@ -29,33 +35,56 @@ import type {
 } from '@/lib/types';
 import { computePostGameReview } from '@/lib/chess-bot';
 import { soundFX } from '@/lib/sound';
-import { getLocalizedTimeControl, translateEndReason, type UiDictionary } from '@/lib/i18n';
+import {
+  getLocalizedPuzzleDifficulty,
+  getLocalizedPuzzleTheme,
+  getLocalizedTimeControl,
+  translateEndReason,
+  type UiDictionary,
+} from '@/lib/i18n';
+import { getLocalizedPuzzleHint, getLocalizedPuzzleTitle } from '@/lib/puzzles';
 import { ChessBoard, type BoardArrow, type BoardHighlight, type PremoveItem } from './ChessBoard';
 import { PlayerBar } from './PlayerBar';
 import { MatchChat } from './MatchChat';
 import { getQualityMeta, MoveQualityBadge } from './MoveQualityBadge';
 
-interface GameWorkspaceProps {
-  game: GameState;
+export interface GameWorkspaceProps {
+  mode?: 'match' | 'puzzle';
+  // Match mode props
+  game?: GameState | null;
   myUid?: string;
-  myUsername: string;
-  dict: UiDictionary;
-  lang?: string;
-  whiteTimeMs: number;
-  blackTimeMs: number;
+  myUsername?: string;
+  whiteTimeMs?: number;
+  blackTimeMs?: number;
   isBoardSynced?: boolean;
   confirmedCheckmate?: { gameId: string; loserColor: PieceColor } | null;
+  onMove?: (
+    from: string,
+    to: string,
+    promotion?: 'q' | 'r' | 'b' | 'n',
+    branchFromPly?: number
+  ) => void;
+  onSendChat?: (text: string) => void;
+  onResign?: () => void;
+  resignPending?: boolean;
+  onOfferDraw?: () => void;
+  onRespondDraw?: (accept: boolean) => void;
+  onRematch?: () => void;
+  rematchPending?: boolean;
+  onBackToLobby?: () => void;
+  onFinishAndReview?: () => void;
+  onOpenCoachStudio?: () => void;
+  // Puzzle mode props
+  puzzle?: DailyPuzzle | null;
+  isPuzzleSolved?: boolean;
+  onBackToPuzzles?: () => void;
+  onNextPuzzle?: () => void;
+  onPuzzleSolved?: (puzzleId: string, attempts: number) => void;
+  // Shared props
+  dict: UiDictionary;
+  lang?: string;
   muted: boolean;
   onToggleMute: () => void;
-  onMove: (from: string, to: string, promotion?: 'q' | 'r' | 'b' | 'n') => void;
-  onSendChat: (text: string) => void;
-  onResign: () => void;
-  onOfferDraw: () => void;
-  onRespondDraw: (accept: boolean) => void;
-  onRematch: () => void;
-  rematchPending?: boolean;
-  onBackToLobby: () => void;
-  onOpenCoachStudio?: () => void;
 }
 
 const PIECE_SCORE: Record<'p' | 'n' | 'b' | 'r' | 'q', number> = {
@@ -93,7 +122,696 @@ function computeCaptured(moves: GameState['moves']) {
   };
 }
 
-export function GameWorkspace({
+export function GameWorkspace(props: GameWorkspaceProps) {
+  if (props.mode === 'puzzle' && props.puzzle) {
+    return (
+      <PuzzleGameWorkspace
+        puzzle={props.puzzle}
+        myUsername={props.myUsername || 'Player'}
+        dict={props.dict}
+        lang={props.lang}
+        muted={props.muted}
+        onToggleMute={props.onToggleMute}
+        isAlreadySolved={Boolean(props.isPuzzleSolved)}
+        onBackToPuzzles={props.onBackToPuzzles || props.onBackToLobby || (() => {})}
+        onNextPuzzle={props.onNextPuzzle}
+        onPuzzleSolved={props.onPuzzleSolved}
+      />
+    );
+  }
+
+  if (!props.game) return null;
+
+  return (
+    <MatchGameWorkspace
+      game={props.game}
+      myUid={props.myUid}
+      myUsername={props.myUsername || 'Player'}
+      dict={props.dict}
+      lang={props.lang}
+      whiteTimeMs={props.whiteTimeMs ?? 0}
+      blackTimeMs={props.blackTimeMs ?? 0}
+      isBoardSynced={props.isBoardSynced}
+      confirmedCheckmate={props.confirmedCheckmate}
+      muted={props.muted}
+      onToggleMute={props.onToggleMute}
+      onMove={props.onMove || (() => {})}
+      onSendChat={props.onSendChat || (() => {})}
+      onResign={props.onResign || (() => {})}
+      resignPending={props.resignPending}
+      onOfferDraw={props.onOfferDraw || (() => {})}
+      onRespondDraw={props.onRespondDraw || (() => {})}
+      onRematch={props.onRematch || (() => {})}
+      rematchPending={props.rematchPending}
+      onBackToLobby={props.onBackToLobby || (() => {})}
+      onFinishAndReview={props.onFinishAndReview}
+      onOpenCoachStudio={props.onOpenCoachStudio}
+    />
+  );
+}
+
+const PUZZLE_DIFFICULTY_COLOR: Record<DailyPuzzle['difficulty'], string> = {
+  easy: 'text-[#81B64C]',
+  intermediate: 'text-[#7AB3E0]',
+  hard: 'text-[#E6912C]',
+  master: 'text-[#F16562]',
+};
+
+interface PuzzlePlayedMove {
+  san: string;
+  color: PieceColor;
+  from: string;
+  to: string;
+}
+
+function PuzzleGameWorkspace({
+  puzzle,
+  myUsername,
+  dict,
+  lang,
+  muted,
+  onToggleMute,
+  isAlreadySolved,
+  onBackToPuzzles,
+  onNextPuzzle,
+  onPuzzleSolved,
+}: {
+  puzzle: DailyPuzzle;
+  myUsername: string;
+  dict: UiDictionary;
+  lang?: string;
+  muted: boolean;
+  onToggleMute: () => void;
+  isAlreadySolved: boolean;
+  onBackToPuzzles: () => void;
+  onNextPuzzle?: () => void;
+  onPuzzleSolved?: (puzzleId: string, attempts: number) => void;
+}) {
+  const [boardFen, setBoardFen] = useState(puzzle.fen);
+  const [stepIdx, setStepIdx] = useState(0);
+  const [playedMoves, setPlayedMoves] = useState<PuzzlePlayedMove[]>([]);
+  const [lastMove, setLastMove] = useState<{ from: string; to: string } | null>(null);
+  const [status, setStatus] = useState<
+    'playing' | 'replying' | 'wrong' | 'solved' | 'solution_shown'
+  >('playing');
+  const [attempts, setAttempts] = useState(0);
+  const [hintLevel, setHintLevel] = useState<0 | 1 | 2>(0);
+  const [wrongSquares, setWrongSquares] = useState<string[]>([]);
+  const [flipped, setFlipped] = useState(false);
+  const [arrowMode, setArrowMode] = useState(false);
+  const [arrows, setArrows] = useState<BoardArrow[]>([]);
+  const [highlights, setHighlights] = useState<BoardHighlight[]>([]);
+
+  const timersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const onPuzzleSolvedRef = useRef(onPuzzleSolved);
+  useEffect(() => {
+    onPuzzleSolvedRef.current = onPuzzleSolved;
+  }, [onPuzzleSolved]);
+
+  function clearAllTimers() {
+    for (const t of timersRef.current) {
+      clearTimeout(t);
+    }
+    timersRef.current = [];
+  }
+
+  useEffect(() => {
+    clearAllTimers();
+    return () => clearAllTimers();
+  }, [puzzle.id]);
+
+  function handleRetry() {
+    clearAllTimers();
+    setBoardFen(puzzle.fen);
+    setStepIdx(0);
+    setPlayedMoves([]);
+    setLastMove(null);
+    setStatus('playing');
+    setAttempts(0);
+    setHintLevel(0);
+    setWrongSquares([]);
+    setArrows([]);
+    setHighlights([]);
+  }
+
+  function playSoundForSan(san: string, captured?: string, promotion?: string, isPlayer = true) {
+    if (san.includes('+') || san.includes('#')) {
+      soundFX.playCheck(Boolean(captured));
+    } else if (san === 'O-O' || san === 'O-O-O') {
+      soundFX.playCastle();
+    } else if (promotion) {
+      soundFX.playPromote();
+    } else if (captured) {
+      soundFX.playCapture();
+    } else if (isPlayer) {
+      soundFX.playMove();
+    } else {
+      soundFX.playOpponentMove();
+    }
+  }
+
+  function handlePlayerMove(
+    from: string,
+    to: string,
+    promotion?: 'q' | 'r' | 'b' | 'n'
+  ) {
+    if (status !== 'playing' && status !== 'wrong') return;
+    const expected = puzzle.solution[stepIdx];
+    if (!expected) return;
+
+    let mvResult: ReturnType<Chess['move']> | null = null;
+    let nextFen = boardFen;
+    let deliversCheckmate = false;
+    try {
+      const testChess = new Chess(boardFen);
+      mvResult = testChess.move({ from, to, promotion });
+      nextFen = testChess.fen();
+      deliversCheckmate = testChess.isCheckmate();
+    } catch {
+      return;
+    }
+    if (!mvResult) return;
+
+    const normalizedPromo = promotion || undefined;
+    const expectedPromo = expected.promotion || undefined;
+    const isExactMatch =
+      from === expected.from &&
+      to === expected.to &&
+      normalizedPromo === expectedPromo;
+    const isFinalAltMate =
+      stepIdx === puzzle.solution.length - 1 && deliversCheckmate;
+
+    if (!isExactMatch && !isFinalAltMate) {
+      setAttempts((a) => a + 1);
+      setStatus('wrong');
+      setWrongSquares([from, to]);
+      soundFX.playPremove();
+      const t = setTimeout(() => {
+        setWrongSquares([]);
+      }, 650);
+      timersRef.current.push(t);
+      return;
+    }
+
+    const nextAttempts = attempts + 1;
+    setWrongSquares([]);
+    setHintLevel(0);
+    setBoardFen(nextFen);
+    setLastMove({ from, to });
+    setPlayedMoves((prev) => [
+      ...prev,
+      { san: mvResult!.san, color: mvResult!.color, from, to },
+    ]);
+
+    const afterPlayerStepIdx = stepIdx + 1;
+
+    if (isFinalAltMate || afterPlayerStepIdx >= puzzle.solution.length) {
+      soundFX.playGameOver(true);
+      setStepIdx(puzzle.solution.length);
+      setStatus('solved');
+      onPuzzleSolvedRef.current?.(puzzle.id, nextAttempts);
+      return;
+    }
+
+    playSoundForSan(mvResult.san, mvResult.captured, mvResult.promotion, true);
+    setStepIdx(afterPlayerStepIdx);
+    setStatus('replying');
+
+    const oppStep = puzzle.solution[afterPlayerStepIdx];
+    const replyTimer = setTimeout(() => {
+      try {
+        const replyChess = new Chess(nextFen);
+        const oppMove = replyChess.move({
+          from: oppStep.from,
+          to: oppStep.to,
+          promotion: oppStep.promotion,
+        });
+        if (!oppMove) {
+          setStatus('playing');
+          return;
+        }
+        setBoardFen(replyChess.fen());
+        setLastMove({ from: oppStep.from, to: oppStep.to });
+        setPlayedMoves((prev) => [
+          ...prev,
+          {
+            san: oppMove.san,
+            color: oppMove.color,
+            from: oppStep.from,
+            to: oppStep.to,
+          },
+        ]);
+        const nextIdx = afterPlayerStepIdx + 1;
+        setStepIdx(nextIdx);
+        if (nextIdx >= puzzle.solution.length) {
+          soundFX.playGameOver(true);
+          setStatus('solved');
+          onPuzzleSolvedRef.current?.(puzzle.id, nextAttempts);
+        } else {
+          playSoundForSan(oppMove.san, oppMove.captured, oppMove.promotion, false);
+          setStatus('playing');
+        }
+      } catch {
+        setStatus('playing');
+      }
+    }, 420);
+    timersRef.current.push(replyTimer);
+  }
+
+  function handleShowSolution() {
+    clearAllTimers();
+    try {
+      const chess = new Chess(boardFen);
+      const addedMoves: PuzzlePlayedMove[] = [];
+      let latestMove = lastMove;
+      for (let i = stepIdx; i < puzzle.solution.length; i++) {
+        const st = puzzle.solution[i];
+        const mv = chess.move({
+          from: st.from,
+          to: st.to,
+          promotion: st.promotion,
+        });
+        if (!mv) break;
+        addedMoves.push({
+          san: mv.san,
+          color: mv.color,
+          from: st.from,
+          to: st.to,
+        });
+        latestMove = { from: st.from, to: st.to };
+      }
+      setBoardFen(chess.fen());
+      if (addedMoves.length > 0) {
+        setPlayedMoves((prev) => [...prev, ...addedMoves]);
+      }
+      if (latestMove) {
+        setLastMove(latestMove);
+      }
+      setStepIdx(puzzle.solution.length);
+      setHintLevel(0);
+      setWrongSquares([]);
+      setStatus('solution_shown');
+    } catch {
+      setStatus('solution_shown');
+    }
+  }
+
+  function handleShowHint() {
+    if (status !== 'playing' && status !== 'wrong') return;
+    setHintLevel((lvl) => (lvl === 0 ? 1 : 2));
+  }
+
+  const orientation: PieceColor = flipped
+    ? puzzle.playerColor === 'w'
+      ? 'b'
+      : 'w'
+    : puzzle.playerColor;
+
+  const expectedCurrentStep =
+    (status === 'playing' || status === 'wrong') && stepIdx < puzzle.solution.length
+      ? puzzle.solution[stepIdx]
+      : null;
+
+  const activeHighlights = useMemo<BoardHighlight[]>(() => {
+    const out = [...highlights];
+    if (hintLevel >= 1 && expectedCurrentStep) {
+      out.push({ square: expectedCurrentStep.from, color: 'green' });
+    }
+    for (const sq of wrongSquares) {
+      out.push({ square: sq, color: 'red' });
+    }
+    return out;
+  }, [highlights, hintLevel, expectedCurrentStep, wrongSquares]);
+
+  const activeArrows = useMemo<BoardArrow[]>(() => {
+    const out = [...arrows];
+    if (hintLevel >= 2 && expectedCurrentStep) {
+      out.push({
+        from: expectedCurrentStep.from,
+        to: expectedCurrentStep.to,
+        color: 'green',
+      });
+    }
+    return out;
+  }, [arrows, hintLevel, expectedCurrentStep]);
+
+  const totalPlayerSteps = Math.ceil(puzzle.solution.length / 2);
+  const completedPlayerSteps = Math.min(
+    totalPlayerSteps,
+    Math.floor((stepIdx + 1) / 2)
+  );
+  const currentPlayerStepDisplay =
+    status === 'solved' || status === 'solution_shown'
+      ? totalPlayerSteps
+      : Math.min(totalPlayerSteps, completedPlayerSteps + 1);
+
+  const canInteractBoard = status === 'playing' || status === 'wrong';
+  const topColor: PieceColor = orientation === 'w' ? 'b' : 'w';
+  const bottomColor: PieceColor = orientation;
+
+  const renderSideHeader = (color: PieceColor, isPlayerRow: boolean, activeNow: boolean) => (
+    <div
+      className={`flex items-center justify-between px-3 py-2 rounded bg-[#262421] border ${
+        activeNow ? 'border-[#81B64C]' : 'border-[#3C3A36]'
+      } my-1.5`}
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <span
+          className={`w-3.5 h-3.5 rounded-[3px] border shrink-0 ${
+            color === 'w'
+              ? 'bg-[#F3F3F2] border-[#9E9D9A]'
+              : 'bg-[#1D1B18] border-[#6B6760]'
+          }`}
+          aria-hidden="true"
+        />
+        <span className="text-xs sm:text-sm font-bold text-white truncate">
+          {isPlayerRow ? myUsername : `${dict.puzzleModeBadge} #${puzzle.dayNumber}`}
+        </span>
+        <span className="text-xs text-[#9E9D9A] font-mono-tabular shrink-0">
+          ({isPlayerRow ? (color === 'w' ? dict.colorWhite : dict.colorBlack) : `${puzzle.rating} ELO`})
+        </span>
+      </div>
+      {activeNow && (
+        <span className="text-[11px] font-bold text-[#81B64C] shrink-0">
+          {dict.puzzleYourTurnToMove}
+        </span>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="max-w-[1160px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Puzzle Board + Side Indicators */}
+        <div className="lg:col-span-7 flex flex-col items-center">
+          <div className="w-full max-w-[600px]">
+            {renderSideHeader(
+              topColor,
+              topColor === puzzle.playerColor,
+              canInteractBoard && topColor === puzzle.playerColor
+            )}
+
+            <ChessBoard
+              key={puzzle.id}
+              fen={boardFen}
+              orientation={orientation}
+              canInteract={canInteractBoard}
+              canPremove={false}
+              playerColor={puzzle.playerColor}
+              lastMove={lastMove}
+              arrowMode={arrowMode}
+              arrows={activeArrows}
+              highlights={activeHighlights}
+              onArrowsChange={setArrows}
+              onHighlightsChange={setHighlights}
+              lang={lang}
+              onMove={handlePlayerMove}
+            />
+
+            {renderSideHeader(
+              bottomColor,
+              bottomColor === puzzle.playerColor,
+              canInteractBoard && bottomColor === puzzle.playerColor
+            )}
+          </div>
+        </div>
+
+        {/* Right: Puzzle Panel */}
+        <div className="lg:col-span-5 bg-[#262421] border border-[#3C3A36] rounded-md overflow-hidden flex flex-col">
+          {/* Top Bar */}
+          <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#21201D] border-b border-[#3C3A36]">
+            <button
+              type="button"
+              onClick={onBackToPuzzles}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#BABABA] hover:text-white transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{dict.puzzleBackToPuzzles}</span>
+            </button>
+            <span className="text-xs font-semibold text-[#9E9D9A] font-mono-tabular inline-flex items-center gap-1.5">
+              <Puzzle className="w-3.5 h-3.5 text-[#81B64C]" />
+              <span>
+                {dict.puzzleModeBadge} #{puzzle.dayNumber} · {puzzle.rating} ELO
+              </span>
+            </span>
+          </div>
+
+          {/* Puzzle Info & Live Status */}
+          <div className="p-4 bg-[#2E2B27] border-b border-[#3C3A36] space-y-3">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[#9E9D9A] uppercase tracking-wider">
+                  {dict.puzzleStepProgress
+                    .replace('{current}', String(currentPlayerStepDisplay))
+                    .replace('{total}', String(totalPlayerSteps))}
+                </span>
+                {(isAlreadySolved || status === 'solved') && (
+                  <span className="inline-flex items-center gap-1 text-xs font-bold text-[#81B64C]">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{dict.puzzleSolvedTag}</span>
+                  </span>
+                )}
+              </div>
+
+              <h2 className="text-lg font-extrabold text-white leading-snug">
+                {getLocalizedPuzzleTitle(puzzle, lang)}
+              </h2>
+
+              <p className="text-xs text-[#C3C2C0] flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className={`font-bold ${PUZZLE_DIFFICULTY_COLOR[puzzle.difficulty]}`}>
+                  {getLocalizedPuzzleDifficulty(puzzle.difficulty, lang)}
+                </span>
+                <span className="text-[#6B6760]">·</span>
+                <span>{getLocalizedPuzzleTheme(puzzle.theme, lang)}</span>
+                <span className="text-[#6B6760]">·</span>
+                <span>
+                  {puzzle.playerColor === 'w'
+                    ? dict.puzzleWhiteToMove
+                    : dict.puzzleBlackToMove}
+                </span>
+              </p>
+            </div>
+
+            {/* Interactive Tactical Status Box */}
+            {status === 'solved' ? (
+              <div className="p-3 rounded bg-[#21201D] border border-[#81B64C]/60 space-y-2.5">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#81B64C] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold text-white">
+                      {dict.puzzleSolvedHeadline}
+                    </p>
+                    <p className="text-xs text-[#C3C2C0] mt-0.5">
+                      {dict.puzzleSolvedDesc}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onNextPuzzle && (
+                    <button
+                      type="button"
+                      onClick={onNextPuzzle}
+                      className="px-4 py-2 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-xs font-extrabold border-b-2 border-[#5D8A32] inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <span>{dict.puzzleNextPuzzleBtn}</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleRetry}
+                    className="px-3 py-2 rounded bg-[#3C3A36] hover:bg-[#4B4843] text-[#E5E4E2] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{dict.puzzleRetryBtn}</span>
+                  </button>
+                </div>
+              </div>
+            ) : status === 'solution_shown' ? (
+              <div className="p-3 rounded bg-[#21201D] border border-[#5C5852] space-y-2.5">
+                <div>
+                  <p className="text-sm font-extrabold text-white">
+                    {dict.puzzleSolutionShownHeadline}
+                  </p>
+                  <p className="text-xs text-[#C3C2C0] mt-0.5">
+                    {dict.puzzleSolutionShownDesc}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRetry}
+                    className="px-4 py-2 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-xs font-extrabold border-b-2 border-[#5D8A32] inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{dict.puzzleRetryBtn}</span>
+                  </button>
+                  {onNextPuzzle && (
+                    <button
+                      type="button"
+                      onClick={onNextPuzzle}
+                      className="px-3 py-2 rounded bg-[#3C3A36] hover:bg-[#4B4843] text-[#E5E4E2] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <span>{dict.puzzleNextPuzzleBtn}</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : status === 'wrong' ? (
+              <div className="p-3 rounded bg-[#382321] border border-[#EB6150]/55 flex items-center gap-2 text-xs font-bold text-[#F8B4AC]">
+                <X className="w-4 h-4 text-[#EB6150] shrink-0" />
+                <span>{dict.puzzleWrongMove}</span>
+              </div>
+            ) : status === 'replying' ? (
+              <div className="p-3 rounded bg-[#21201D] border border-[#3C3A36] flex items-center gap-2 text-xs font-semibold text-[#DAD9D7]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#81B64C] shrink-0" />
+                <span>{dict.puzzleOpponentReplying}</span>
+              </div>
+            ) : (
+              <div className="p-3 rounded bg-[#21201D] border border-[#3C3A36] space-y-1.5">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Target className="w-4 h-4 text-[#81B64C] shrink-0" />
+                  <span>
+                    {stepIdx > 0 ? dict.puzzleCorrectKeepGoing : dict.puzzleFindBestSeq}
+                  </span>
+                </div>
+                {hintLevel >= 2 && (
+                  <p className="text-xs text-[#E7C666] leading-relaxed pl-6">
+                    {getLocalizedPuzzleHint(puzzle, lang)}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Played Solution Moves List */}
+          <div className="px-3.5 py-2 bg-[#21201D] border-b border-[#3C3A36] text-[11px] font-bold text-[#9E9D9A] uppercase tracking-wider">
+            {dict.puzzleMovesHistoryTitle}
+          </div>
+          <div className="h-[160px] overflow-y-auto font-mono-tabular text-xs bg-[#262421]">
+            {playedMoves.length === 0 ? (
+              <p className="text-[#8B8987] text-center py-10 font-sans px-4">
+                {dict.puzzleMovesHistoryEmpty}
+              </p>
+            ) : (
+              <div>
+                {playedMoves.map((mv, idx) => (
+                  <div
+                    key={`${idx}-${mv.san}`}
+                    className={`flex items-center justify-between px-3.5 py-1.5 ${
+                      idx % 2 === 0 ? 'bg-[#262421]' : 'bg-[#2B2926]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-[#8B8987] w-6">{idx + 1}.</span>
+                      <span
+                        className={`inline-block w-2 h-2 rounded-[2px] border ${
+                          mv.color === 'w'
+                            ? 'bg-[#F3F3F2] border-[#9E9D9A]'
+                            : 'bg-[#1D1B18] border-[#6B6760]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="font-bold text-white">{mv.san}</span>
+                    </div>
+                    <span className="text-[11px] text-[#8B8987]">
+                      {mv.from}→{mv.to}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Controls & Tactical Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-[#21201D] border-t border-[#3C3A36]">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleRetry}
+                title={dict.puzzleRetryBtn}
+                aria-label={dict.puzzleRetryBtn}
+                className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setFlipped((f) => !f)}
+                title={dict.flipBoard}
+                aria-label={dict.flipBoard}
+                className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleMute}
+                aria-label={muted ? dict.audioUnmute : dict.audioMute}
+                className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+              >
+                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setArrowMode((m) => !m)}
+                title={dict.arrowsTooltip}
+                className={`px-2 py-1 rounded text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                  arrowMode
+                    ? 'bg-[#FFAA00] text-[#21201D]'
+                    : 'text-[#BABABA] hover:text-white hover:bg-[#3C3A36]'
+                }`}
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>{dict.arrowsBtn}</span>
+              </button>
+              {(arrows.length > 0 || highlights.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setArrows([]);
+                    setHighlights([]);
+                  }}
+                  aria-label={dict.clearArrowsLabel}
+                  title={dict.clearArrowsLabel}
+                  className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+                >
+                  <Eraser className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {status !== 'solved' && status !== 'solution_shown' && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleShowHint}
+                  disabled={status === 'replying'}
+                  className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] disabled:opacity-40 text-xs text-[#E7C666] font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Lightbulb className="w-3.5 h-3.5" />
+                  <span>{dict.puzzleHintBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShowSolution}
+                  disabled={status === 'replying'}
+                  className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] disabled:opacity-40 text-xs text-[#DAD9D7] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>{dict.puzzleShowSolutionBtn}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MatchGameWorkspace({
   game,
   myUid,
   myUsername,
@@ -108,13 +826,43 @@ export function GameWorkspace({
   onMove,
   onSendChat,
   onResign,
+  resignPending = false,
   onOfferDraw,
   onRespondDraw,
   onRematch,
   rematchPending = false,
   onBackToLobby,
+  onFinishAndReview,
   onOpenCoachStudio,
-}: GameWorkspaceProps) {
+}: {
+  game: GameState;
+  myUid?: string;
+  myUsername: string;
+  dict: UiDictionary;
+  lang?: string;
+  whiteTimeMs: number;
+  blackTimeMs: number;
+  isBoardSynced?: boolean;
+  confirmedCheckmate?: { gameId: string; loserColor: PieceColor } | null;
+  muted: boolean;
+  onToggleMute: () => void;
+  onMove: (
+    from: string,
+    to: string,
+    promotion?: 'q' | 'r' | 'b' | 'n',
+    branchFromPly?: number
+  ) => void;
+  onSendChat: (text: string) => void;
+  onResign: () => void;
+  resignPending?: boolean;
+  onOfferDraw: () => void;
+  onRespondDraw: (accept: boolean) => void;
+  onRematch: () => void;
+  rematchPending?: boolean;
+  onBackToLobby: () => void;
+  onFinishAndReview?: () => void;
+  onOpenCoachStudio?: () => void;
+}) {
   const myColor: PieceColor = (() => {
     if (myUid) {
       if (!game.white.isBot && game.white.uid === myUid) return 'w';
@@ -157,7 +905,10 @@ export function GameWorkspace({
     return game.moves[viewMoveIndex]?.fen || game.fen;
   }, [game.fen, game.moves, viewMoveIndex]);
 
-  const activeMoveIndex = viewMoveIndex === null ? game.moves.length - 1 : viewMoveIndex;
+  const activeMoveIndex =
+    viewMoveIndex === null
+      ? game.moves.length - 1
+      : Math.min(viewMoveIndex, game.moves.length - 1);
   const inspectedMove: GameMove | null =
     activeMoveIndex >= 0 && game.moves[activeMoveIndex] ? game.moves[activeMoveIndex] : null;
 
@@ -253,8 +1004,14 @@ export function GameWorkspace({
 
   const opponent = myColor === 'w' ? game.black : game.white;
   const isDummyTraining = Boolean(game.isBotGame && game.botId === 'dummy');
+  const isDummyEditable = Boolean(
+    isDummyTraining &&
+      (isActive ||
+        (isInspectingHistory &&
+          (game.status === 'checkmate' || game.status === 'stalemate' || game.status === 'draw')))
+  );
   const canMoveNow =
-    isActive && !isInspectingHistory && (isDummyTraining || game.turn === myColor);
+    isDummyEditable || (isActive && !isInspectingHistory && game.turn === myColor);
   const canPremoveNow =
     isActive && !isInspectingHistory && !isDummyTraining && game.turn !== myColor;
   const incomingDrawOffer = isActive && game.drawOfferBy !== null && game.drawOfferBy !== myColor;
@@ -452,8 +1209,12 @@ export function GameWorkspace({
               onHighlightsChange={setHighlights}
               lang={lang}
               onMove={(from, to, promo) => {
+                const branchFromPly =
+                  isDummyTraining && isInspectingHistory
+                    ? Math.max(0, activeMoveIndex + 1)
+                    : undefined;
                 setViewMoveIndex(null);
-                onMove(from, to, promo);
+                onMove(from, to, promo, branchFromPly);
               }}
             />
 
@@ -761,12 +1522,14 @@ export function GameWorkspace({
           </div>
 
           {isInspectingHistory && (
-            <div className="px-3 py-1.5 bg-[#383530] border-t border-[#45433E] flex items-center justify-between text-xs text-[#F5F682]">
-              <span>...</span>
+            <div className="px-3 py-1.5 bg-[#383530] border-t border-[#45433E] flex items-center justify-between gap-2 text-xs text-[#F5F682]">
+              <span className="truncate">
+                {isDummyEditable ? dict.dummyEditHistoryHint : '...'}
+              </span>
               <button
                 type="button"
                 onClick={() => setViewMoveIndex(null)}
-                className="underline font-bold"
+                className="underline font-bold shrink-0"
               >
                 Live
               </button>
@@ -879,10 +1642,15 @@ export function GameWorkspace({
                 {isDummyTraining ? (
                   <button
                     type="button"
-                    onClick={onResign}
-                    className="px-3 py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-xs text-white font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    disabled={resignPending}
+                    onClick={onFinishAndReview || onResign}
+                    className="px-3 py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-60 text-xs text-white font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                   >
-                    <GraduationCap className="w-3.5 h-3.5" />
+                    {resignPending ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <GraduationCap className="w-3.5 h-3.5" />
+                    )}
                     <span>{dict.finishAndReviewBtn}</span>
                   </button>
                 ) : (
@@ -890,7 +1658,7 @@ export function GameWorkspace({
                     <button
                       type="button"
                       onClick={onOfferDraw}
-                      disabled={game.drawOfferBy === myColor}
+                      disabled={resignPending || game.drawOfferBy === myColor}
                       className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] disabled:opacity-40 text-xs text-[#DAD9D7] font-semibold inline-flex items-center gap-1"
                     >
                       <Handshake className="w-3.5 h-3.5" />
@@ -900,8 +1668,9 @@ export function GameWorkspace({
                     {!confirmResign ? (
                       <button
                         type="button"
+                        disabled={resignPending}
                         onClick={() => setConfirmResign(true)}
-                        className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#CA3431] text-xs text-[#DAD9D7] hover:text-white font-semibold inline-flex items-center gap-1 transition-colors"
+                        className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#CA3431] disabled:opacity-50 text-xs text-[#DAD9D7] hover:text-white font-semibold inline-flex items-center gap-1 transition-colors"
                       >
                         <Flag className="w-3.5 h-3.5" />
                         <span>{dict.resign}</span>
@@ -910,18 +1679,20 @@ export function GameWorkspace({
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
+                          disabled={resignPending}
                           onClick={() => {
                             setConfirmResign(false);
                             onResign();
                           }}
-                          className="px-2.5 py-1.5 rounded bg-[#CA3431] text-xs text-white font-bold"
+                          className="px-2.5 py-1.5 rounded bg-[#CA3431] disabled:opacity-50 text-xs text-white font-bold"
                         >
                           {dict.confirm}
                         </button>
                         <button
                           type="button"
+                          disabled={resignPending}
                           onClick={() => setConfirmResign(false)}
-                          className="px-2 py-1.5 rounded bg-[#3C3A36] text-xs text-[#DAD9D7]"
+                          className="px-2 py-1.5 rounded bg-[#3C3A36] disabled:opacity-50 text-xs text-[#DAD9D7]"
                         >
                           {dict.no}
                         </button>

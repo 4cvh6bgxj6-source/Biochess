@@ -47,6 +47,7 @@ export function PlayerBar({
 }: PlayerBarProps) {
   const isLowTime = timeControl !== 'unlimited' && timeMs > 0 && timeMs <= 20000;
   const botDef = player.isBot && player.botId ? BOT_DEFINITIONS[player.botId] : null;
+  const isDummyBot = Boolean(player.isBot && player.botId === 'dummy');
   const capturedColor: PieceColor = color === 'w' ? 'b' : 'w';
   const activeTurn = isGameActive && isTurn;
 
@@ -77,10 +78,10 @@ export function PlayerBar({
                 {flagBadge}
               </span>
             )}
-            <ChessTitleBadge elo={player.elo} size="xs" />
+            <ChessTitleBadge elo={isDummyBot ? null : player.elo} size="xs" />
             <span className="font-bold text-white truncate">{player.username}</span>
             <span className="text-[#9E9D9A] font-mono-tabular text-xs shrink-0">
-              ({player.elo})
+              ({isDummyBot ? '?' : player.elo})
             </span>
             {isSelf && (
               <span className="text-[11px] text-[#9E9D9A] shrink-0">
