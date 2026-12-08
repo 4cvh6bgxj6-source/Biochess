@@ -1,4 +1,4 @@
-const CACHE_NAME = 'biochess-pwa-v1';
+const CACHE_NAME = 'biochess-pwa-v2';
 const STATIC_ASSETS = [
   '/manifest.webmanifest',
   '/pwa-192x192.png',

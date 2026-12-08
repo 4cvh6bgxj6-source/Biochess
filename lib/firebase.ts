@@ -3,7 +3,29 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+import fallbackConfig from '../firebase-applet-config.json';
+
+const firebaseConfig = {
+  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || fallbackConfig.apiKey,
+  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || fallbackConfig.authDomain,
+  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || fallbackConfig.projectId,
+  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || fallbackConfig.storageBucket,
+  messagingSenderId:
+    process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || fallbackConfig.messagingSenderId,
+  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID || fallbackConfig.appId,
+  ...(process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID || fallbackConfig.measurementId
+    ? {
+        measurementId:
+          process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID || fallbackConfig.measurementId,
+      }
+    : {}),
+};
+
+const databaseId = (
+  process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID ||
+  fallbackConfig.firestoreDatabaseId ||
+  '(default)'
+).trim();
 
 function initFirebaseApp(): FirebaseApp {
   if (getApps().length > 0) {
@@ -14,7 +36,10 @@ function initFirebaseApp(): FirebaseApp {
 
 const app = initFirebaseApp();
 
-export const db: Firestore = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db: Firestore =
+  databaseId && databaseId !== '(default)'
+    ? getFirestore(app, databaseId)
+    : getFirestore(app);
 export const auth: Auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -75,6 +100,7 @@ let connectionTested = false;
 
 export async function testConnection(): Promise<void> {
   if (connectionTested) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   connectionTested = true;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));

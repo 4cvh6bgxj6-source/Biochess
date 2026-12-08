@@ -195,6 +195,7 @@ service cloud.firestore {
         data.blackElo is number && data.blackElo >= 0 && data.blackElo <= 10000 &&
         data.blackIsBot is bool &&
         isValidParticipantList(data.participantUids) &&
+        (data.isBotGame || data.participantUids.size() == 2) &&
         data.fen is string && data.fen.size() >= 10 && data.fen.size() <= 200 &&
         data.pgn is string && data.pgn.size() <= 8000 &&
         data.turn in ['w', 'b'] &&
@@ -641,177 +642,313 @@ service cloud.firestore {
         isValidEntityId(gameId) &&
         isValidGame(incoming()) &&
         (existing().whiteUid == request.auth.uid || existing().blackUid == request.auth.uid) &&
-        incoming().id == existing().id &&
+        incoming().id == gameId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
         incoming().whiteUid == existing().whiteUid &&
-        incoming().whiteUsername == existing().whiteUsername &&
-        incoming().whiteElo == existing().whiteElo &&
-        incoming().whiteIsBot == existing().whiteIsBot &&
         incoming().blackUid == existing().blackUid &&
-        incoming().blackUsername == existing().blackUsername &&
-        incoming().blackElo == existing().blackElo &&
-        incoming().blackIsBot == existing().blackIsBot &&
-        incoming().participantUids == existing().participantUids &&
-        incoming().timeControl == existing().timeControl &&
-        incoming().isBotGame == existing().isBotGame &&
-        incoming().botId == existing().botId &&
-        incoming().createdAt == existing().createdAt &&
+        (!('participantUids' in existing()) || !isValidParticipantList(existing().participantUids) || (('isBotGame' in existing()) && existing().isBotGame == false && existing().participantUids.size() < 2) || (('isBotGame' in existing()) && existing().isBotGame == true && ('bot' in existing().participantUids)) || incoming().participantUids == existing().participantUids) &&
+        (!('whiteIsBot' in existing()) || !(existing().whiteIsBot is bool) || incoming().whiteIsBot == existing().whiteIsBot) &&
+        (!('blackIsBot' in existing()) || !(existing().blackIsBot is bool) || incoming().blackIsBot == existing().blackIsBot) &&
+        (!('isBotGame' in existing()) || !(existing().isBotGame is bool) || incoming().isBotGame == existing().isBotGame) &&
+        (!('botId' in existing()) || !(existing().botId == '' || isValidBotId(existing().botId)) || (('isBotGame' in existing()) && existing().isBotGame == false && existing().botId != '') || incoming().botId == existing().botId) &&
+        (!('timeControl' in existing()) || !isValidTimeControl(existing().timeControl) || incoming().timeControl == existing().timeControl) &&
+        (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+        (('createdAt' in existing() && existing().createdAt is timestamp) || incoming().createdAt == request.time) &&
         incoming().updatedAt == request.time &&
         (
-          // Active match actions (or Dummy training rewind/edit before resignation)
           (
+            isValidGame(existing()) &&
+            incoming().whiteUsername == existing().whiteUsername &&
+            incoming().whiteElo == existing().whiteElo &&
+            incoming().blackUsername == existing().blackUsername &&
+            incoming().blackElo == existing().blackElo &&
             (
-              existing().status == 'active' ||
+              // Active match actions (or Dummy training rewind/edit before resignation)
               (
-                existing().isBotGame &&
-                existing().botId == 'dummy' &&
-                existing().status in ['checkmate', 'stalemate', 'draw']
-              )
-            ) &&
-            (
-              // Action: Play Move (PvP turn-enforced + atomic status/winner validation; Dummy allows branching from an earlier ply)
-              (
-                incoming().movesCount is int &&
-                incoming().whiteTimeMs is int &&
-                incoming().blackTimeMs is int &&
                 (
-                  (existing().status == 'active' && incoming().movesCount == safeInt(existing().movesCount) + 1) ||
+                  existing().status == 'active' ||
                   (
                     existing().isBotGame &&
                     existing().botId == 'dummy' &&
-                    incoming().movesCount >= 1 &&
-                    incoming().movesCount <= safeInt(existing().movesCount) + 1
+                    existing().status in ['checkmate', 'stalemate', 'draw']
                   )
                 ) &&
-                incoming().lastMoveAt == request.time &&
-                incoming().drawOfferBy == '' &&
                 (
-                  (incoming().status == 'active' && incoming().winner == '') ||
-                  (incoming().status == 'checkmate' && incoming().winner in ['w', 'b']) ||
-                  (incoming().status in ['stalemate', 'draw'] && incoming().winner == 'draw')
-                ) &&
-                (
-                  existing().isBotGame ||
-                  (existing().turn == 'w' && request.auth.uid == existing().whiteUid && incoming().turn == 'b') ||
-                  (existing().turn == 'b' && request.auth.uid == existing().blackUid && incoming().turn == 'w')
-                ) &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'fen', 'pgn', 'turn', 'movesCount', 'status', 'winner',
-                  'endReason', 'whiteTimeMs', 'blackTimeMs', 'drawOfferBy',
-                  'lastMoveAt', 'updatedAt'
-                ])
+                  // Action: Play Move (PvP turn-enforced + atomic status/winner validation; Dummy allows branching from an earlier ply)
+                  (
+                    incoming().movesCount is int &&
+                    incoming().whiteTimeMs is int &&
+                    incoming().blackTimeMs is int &&
+                    (
+                      (existing().status == 'active' && incoming().movesCount == safeInt(existing().movesCount) + 1) ||
+                      (
+                        existing().isBotGame &&
+                        existing().botId == 'dummy' &&
+                        incoming().movesCount >= 1 &&
+                        incoming().movesCount <= safeInt(existing().movesCount) + 1
+                      )
+                    ) &&
+                    incoming().lastMoveAt == request.time &&
+                    incoming().drawOfferBy == '' &&
+                    (
+                      (incoming().status == 'active' && incoming().winner == '') ||
+                      (incoming().status == 'checkmate' && incoming().winner in ['w', 'b']) ||
+                      (incoming().status in ['stalemate', 'draw'] && incoming().winner == 'draw')
+                    ) &&
+                    (
+                      existing().isBotGame ||
+                      (existing().turn == 'w' && request.auth.uid == existing().whiteUid && incoming().turn == 'b') ||
+                      (existing().turn == 'b' && request.auth.uid == existing().blackUid && incoming().turn == 'w')
+                    ) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'fen', 'pgn', 'turn', 'movesCount', 'status', 'winner',
+                      'endReason', 'whiteTimeMs', 'blackTimeMs', 'drawOfferBy',
+                      'lastMoveAt', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Offer Draw
+                  (
+                    existing().status == 'active' &&
+                    incoming().status == 'active' &&
+                    existing().drawOfferBy == '' &&
+                    (
+                      (request.auth.uid == existing().whiteUid && incoming().drawOfferBy == 'w') ||
+                      (request.auth.uid == existing().blackUid && incoming().drawOfferBy == 'b')
+                    ) &&
+                    incoming().lastMoveAt == existing().lastMoveAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['drawOfferBy', 'updatedAt'])
+                  ) ||
+                  // Action: Decline Draw
+                  (
+                    existing().status == 'active' &&
+                    incoming().status == 'active' &&
+                    existing().drawOfferBy != '' &&
+                    incoming().drawOfferBy == '' &&
+                    (
+                      existing().isBotGame ||
+                      (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
+                      (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
+                    ) &&
+                    incoming().lastMoveAt == existing().lastMoveAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['drawOfferBy', 'updatedAt'])
+                  ) ||
+                  // Action: Accept Draw
+                  (
+                    existing().status == 'active' &&
+                    existing().drawOfferBy != '' &&
+                    incoming().status == 'draw' &&
+                    incoming().winner == 'draw' &&
+                    incoming().drawOfferBy == '' &&
+                    (
+                      existing().isBotGame ||
+                      (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
+                      (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
+                    ) &&
+                    incoming().lastMoveAt == existing().lastMoveAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Resign (loser sets opponent as winner)
+                  (
+                    existing().status == 'active' &&
+                    incoming().status == 'resigned' &&
+                    (
+                      (request.auth.uid == existing().whiteUid && incoming().winner == 'b') ||
+                      (request.auth.uid == existing().blackUid && incoming().winner == 'w')
+                    ) &&
+                    incoming().lastMoveAt == existing().lastMoveAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
+                    ])
+                  ) ||
+                  // Action: Claim Timeout
+                  (
+                    existing().status == 'active' &&
+                    existing().timeControl != 'unlimited' &&
+                    existing().movesCount >= 1 &&
+                    incoming().status == 'timeout' &&
+                    incoming().whiteTimeMs is int &&
+                    incoming().blackTimeMs is int &&
+                    (
+                      (existing().turn == 'w' && incoming().winner == 'b' && incoming().whiteTimeMs == 0) ||
+                      (existing().turn == 'b' && incoming().winner == 'w' && incoming().blackTimeMs == 0)
+                    ) &&
+                    incoming().lastMoveAt == existing().lastMoveAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'winner', 'endReason', 'whiteTimeMs', 'blackTimeMs',
+                      'drawOfferBy', 'updatedAt'
+                    ])
+                  )
+                )
               ) ||
-              // Action: Offer Draw
+              // Terminal match actions ONLY: individual ELO settlement & rematch linking
               (
-                existing().status == 'active' &&
-                incoming().status == 'active' &&
-                existing().drawOfferBy == '' &&
-                (
-                  (request.auth.uid == existing().whiteUid && incoming().drawOfferBy == 'w') ||
-                  (request.auth.uid == existing().blackUid && incoming().drawOfferBy == 'b')
-                ) &&
+                existing().status != 'active' &&
                 incoming().lastMoveAt == existing().lastMoveAt &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['drawOfferBy', 'updatedAt'])
-              ) ||
-              // Action: Decline Draw
-              (
-                existing().status == 'active' &&
-                incoming().status == 'active' &&
-                existing().drawOfferBy != '' &&
-                incoming().drawOfferBy == '' &&
                 (
-                  existing().isBotGame ||
-                  (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
-                  (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
-                ) &&
-                incoming().lastMoveAt == existing().lastMoveAt &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['drawOfferBy', 'updatedAt'])
-              ) ||
-              // Action: Accept Draw
-              (
-                existing().status == 'active' &&
-                existing().drawOfferBy != '' &&
-                incoming().status == 'draw' &&
-                incoming().winner == 'draw' &&
-                incoming().drawOfferBy == '' &&
-                (
-                  existing().isBotGame ||
-                  (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
-                  (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
-                ) &&
-                incoming().lastMoveAt == existing().lastMoveAt &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
-                ])
-              ) ||
-              // Action: Resign (loser sets opponent as winner)
-              (
-                existing().status == 'active' &&
-                incoming().status == 'resigned' &&
-                (
-                  (request.auth.uid == existing().whiteUid && incoming().winner == 'b') ||
-                  (request.auth.uid == existing().blackUid && incoming().winner == 'w')
-                ) &&
-                incoming().lastMoveAt == existing().lastMoveAt &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
-                ])
-              ) ||
-              // Action: Claim Timeout
-              (
-                existing().status == 'active' &&
-                existing().timeControl != 'unlimited' &&
-                existing().movesCount >= 1 &&
-                incoming().status == 'timeout' &&
-                incoming().whiteTimeMs is int &&
-                incoming().blackTimeMs is int &&
-                (
-                  (existing().turn == 'w' && incoming().winner == 'b' && incoming().whiteTimeMs == 0) ||
-                  (existing().turn == 'b' && incoming().winner == 'w' && incoming().blackTimeMs == 0)
-                ) &&
-                incoming().lastMoveAt == existing().lastMoveAt &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'winner', 'endReason', 'whiteTimeMs', 'blackTimeMs',
-                  'drawOfferBy', 'updatedAt'
-                ])
+                  // Action: White claims own ELO result
+                  (
+                    request.auth.uid == existing().whiteUid &&
+                    existing().whiteEloApplied == false &&
+                    incoming().whiteEloApplied == true &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['whiteEloApplied', 'updatedAt'])
+                  ) ||
+                  // Action: Black claims own ELO result
+                  (
+                    request.auth.uid == existing().blackUid &&
+                    existing().blackEloApplied == false &&
+                    incoming().blackEloApplied == true &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['blackEloApplied', 'updatedAt'])
+                  ) ||
+                  // Action: Request rematch
+                  (
+                    existing().rematchRequestedBy == '' &&
+                    (
+                      (request.auth.uid == existing().whiteUid && incoming().rematchRequestedBy == 'w') ||
+                      (request.auth.uid == existing().blackUid && incoming().rematchRequestedBy == 'b')
+                    ) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['rematchRequestedBy', 'updatedAt'])
+                  ) ||
+                  // Action: Accept / Start rematch (atomic new game creation bound to same players)
+                  (
+                    existing().rematchGameId == '' &&
+                    (existing().rematchRequestedBy != '' || existing().isBotGame == true) &&
+                    isValidEntityId(incoming().rematchGameId) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['rematchRequestedBy', 'rematchGameId', 'updatedAt']) &&
+                    existsAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)) &&
+                    getAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)).data.participantUids.hasAll(existing().participantUids)
+                  )
+                )
               )
             )
           ) ||
-          // Terminal match actions ONLY: individual ELO settlement & rematch linking
+          // Action: Sanitize legacy non-conforming game document during a valid participant action
           (
-            existing().status != 'active' &&
-            incoming().lastMoveAt == existing().lastMoveAt &&
+            !isValidGame(existing()) &&
+            (request.auth.uid in incoming().participantUids) &&
+            incoming().whiteElo is int &&
+            incoming().blackElo is int &&
+            incoming().movesCount is int &&
+            incoming().whiteTimeMs is int &&
+            incoming().blackTimeMs is int &&
             (
-              // Action: White claims own ELO result
+              (!('whiteElo' in existing()) || !(existing().whiteElo is number) || existing().whiteElo < 0 || existing().whiteElo > 10000) ||
+              (incoming().whiteElo >= safeInt(existing().whiteElo) - 1 && incoming().whiteElo <= safeInt(existing().whiteElo) + 1)
+            ) &&
+            (
+              (!('blackElo' in existing()) || !(existing().blackElo is number) || existing().blackElo < 0 || existing().blackElo > 10000) ||
+              (incoming().blackElo >= safeInt(existing().blackElo) - 1 && incoming().blackElo <= safeInt(existing().blackElo) + 1)
+            ) &&
+            (
               (
-                request.auth.uid == existing().whiteUid &&
-                existing().whiteEloApplied == false &&
-                incoming().whiteEloApplied == true &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['whiteEloApplied', 'updatedAt'])
-              ) ||
-              // Action: Black claims own ELO result
-              (
-                request.auth.uid == existing().blackUid &&
-                existing().blackEloApplied == false &&
-                incoming().blackEloApplied == true &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['blackEloApplied', 'updatedAt'])
-              ) ||
-              // Action: Request rematch
-              (
-                existing().rematchRequestedBy == '' &&
+                (!('status' in existing()) || existing().status == 'active') &&
                 (
-                  (request.auth.uid == existing().whiteUid && incoming().rematchRequestedBy == 'w') ||
-                  (request.auth.uid == existing().blackUid && incoming().rematchRequestedBy == 'b')
-                ) &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['rematchRequestedBy', 'updatedAt'])
+                  // Legacy Play Move
+                  (
+                    incoming().movesCount == (('movesCount' in existing() && existing().movesCount is number && existing().movesCount >= 0) ? safeInt(existing().movesCount) : 0) + 1 &&
+                    incoming().lastMoveAt == request.time &&
+                    incoming().drawOfferBy == '' &&
+                    (
+                      (incoming().status == 'active' && incoming().winner == '') ||
+                      (incoming().status == 'checkmate' && incoming().winner in ['w', 'b']) ||
+                      (incoming().status in ['stalemate', 'draw'] && incoming().winner == 'draw')
+                    ) &&
+                    (
+                      (('isBotGame' in existing()) && existing().isBotGame == true) ||
+                      (
+                        ('turn' in existing() && existing().turn in ['w', 'b'])
+                          ? (
+                              (existing().turn == 'w' && request.auth.uid == existing().whiteUid && incoming().turn == 'b') ||
+                              (existing().turn == 'b' && request.auth.uid == existing().blackUid && incoming().turn == 'w')
+                            )
+                          : (request.auth.uid == existing().whiteUid && incoming().turn == 'b')
+                      )
+                    )
+                  ) ||
+                  // Legacy Resign
+                  (
+                    incoming().status == 'resigned' &&
+                    (
+                      (request.auth.uid == existing().whiteUid && incoming().winner == 'b') ||
+                      (request.auth.uid == existing().blackUid && incoming().winner == 'w')
+                    ) &&
+                    (!('lastMoveAt' in existing()) || !(existing().lastMoveAt is timestamp) || incoming().lastMoveAt == existing().lastMoveAt)
+                  ) ||
+                  // Legacy Draw
+                  (
+                    incoming().status == 'draw' &&
+                    incoming().winner == 'draw' &&
+                    incoming().drawOfferBy == '' &&
+                    ('drawOfferBy' in existing() && existing().drawOfferBy in ['w', 'b']) &&
+                    (
+                      (('isBotGame' in existing()) && existing().isBotGame == true) ||
+                      (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
+                      (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
+                    )
+                  ) ||
+                  // Legacy Timeout
+                  (
+                    incoming().status == 'timeout' &&
+                    incoming().timeControl != 'unlimited' &&
+                    ('turn' in existing() && existing().turn in ['w', 'b']) &&
+                    (
+                      (existing().turn == 'w' && incoming().winner == 'b' && incoming().whiteTimeMs == 0) ||
+                      (existing().turn == 'b' && incoming().winner == 'w' && incoming().blackTimeMs == 0)
+                    ) &&
+                    (!('lastMoveAt' in existing()) || !(existing().lastMoveAt is timestamp) || incoming().lastMoveAt == existing().lastMoveAt)
+                  ) ||
+                  // Legacy Offer Draw
+                  (
+                    incoming().status == 'active' &&
+                    incoming().movesCount == (('movesCount' in existing() && existing().movesCount is number && existing().movesCount >= 0) ? safeInt(existing().movesCount) : 0) &&
+                    (!('drawOfferBy' in existing()) || existing().drawOfferBy == '') &&
+                    (
+                      (request.auth.uid == existing().whiteUid && incoming().drawOfferBy == 'w') ||
+                      (request.auth.uid == existing().blackUid && incoming().drawOfferBy == 'b')
+                    ) &&
+                    (!('lastMoveAt' in existing()) || !(existing().lastMoveAt is timestamp) || incoming().lastMoveAt == existing().lastMoveAt)
+                  ) ||
+                  // Legacy Decline Draw
+                  (
+                    incoming().status == 'active' &&
+                    incoming().movesCount == (('movesCount' in existing() && existing().movesCount is number && existing().movesCount >= 0) ? safeInt(existing().movesCount) : 0) &&
+                    ('drawOfferBy' in existing() && existing().drawOfferBy in ['w', 'b']) &&
+                    incoming().drawOfferBy == '' &&
+                    (
+                      (('isBotGame' in existing()) && existing().isBotGame == true) ||
+                      (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
+                      (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
+                    ) &&
+                    (!('lastMoveAt' in existing()) || !(existing().lastMoveAt is timestamp) || incoming().lastMoveAt == existing().lastMoveAt)
+                  )
+                )
               ) ||
-              // Action: Accept / Start rematch (atomic new game creation bound to same players)
+              // Legacy Terminal State Locking: only ELO flags & rematch linking
               (
-                existing().rematchGameId == '' &&
-                (existing().rematchRequestedBy != '' || existing().isBotGame == true) &&
-                isValidEntityId(incoming().rematchGameId) &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['rematchRequestedBy', 'rematchGameId', 'updatedAt']) &&
-                existsAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)) &&
-                getAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)).data.participantUids.hasAll(existing().participantUids)
+                ('status' in existing() && existing().status != 'active') &&
+                incoming().status == existing().status &&
+                (!('winner' in existing()) || !(existing().winner in ['', 'w', 'b', 'draw']) || incoming().winner == existing().winner) &&
+                (!('lastMoveAt' in existing()) || !(existing().lastMoveAt is timestamp) || incoming().lastMoveAt == existing().lastMoveAt) &&
+                (
+                  (request.auth.uid == existing().whiteUid && (!('whiteEloApplied' in existing()) || existing().whiteEloApplied == false) && incoming().whiteEloApplied == true) ||
+                  (request.auth.uid == existing().blackUid && (!('blackEloApplied' in existing()) || existing().blackEloApplied == false) && incoming().blackEloApplied == true) ||
+                  (
+                    (!('rematchGameId' in existing()) || existing().rematchGameId == '') &&
+                    (!('rematchRequestedBy' in existing()) || existing().rematchRequestedBy == '') &&
+                    incoming().rematchGameId == '' &&
+                    (
+                      (request.auth.uid == existing().whiteUid && incoming().rematchRequestedBy == 'w') ||
+                      (request.auth.uid == existing().blackUid && incoming().rematchRequestedBy == 'b')
+                    )
+                  ) ||
+                  (
+                    (!('rematchGameId' in existing()) || existing().rematchGameId == '') &&
+                    isValidEntityId(incoming().rematchGameId) &&
+                    existsAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)) &&
+                    getAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)).data.participantUids.hasAll(incoming().participantUids)
+                  )
+                )
               )
             )
           )
@@ -825,7 +962,11 @@ service cloud.firestore {
       match /moves/{moveId} {
         allow get, list: if isVerified() &&
           isValidEntityId(gameId) &&
-          (request.auth.uid in get(/databases/$(database)/documents/games/$(gameId)).data.participantUids);
+          (
+            (request.auth.uid in get(/databases/$(database)/documents/games/$(gameId)).data.participantUids) ||
+            get(/databases/$(database)/documents/games/$(gameId)).data.whiteUid == request.auth.uid ||
+            get(/databases/$(database)/documents/games/$(gameId)).data.blackUid == request.auth.uid
+          );
 
         allow create: if isVerified() &&
           isValidEntityId(gameId) &&
@@ -834,7 +975,9 @@ service cloud.firestore {
           incoming().authorUid == request.auth.uid &&
           moveId == string(incoming().ply) &&
           incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/games/$(gameId)) &&
           (
+            !('status' in get(/databases/$(database)/documents/games/$(gameId)).data) ||
             get(/databases/$(database)/documents/games/$(gameId)).data.status == 'active' ||
             (
               get(/databases/$(database)/documents/games/$(gameId)).data.isBotGame == true &&
@@ -842,7 +985,8 @@ service cloud.firestore {
               get(/databases/$(database)/documents/games/$(gameId)).data.status in ['checkmate', 'stalemate', 'draw']
             )
           ) &&
-          (request.auth.uid in get(/databases/$(database)/documents/games/$(gameId)).data.participantUids) &&
+          existsAfter(/databases/$(database)/documents/games/$(gameId)) &&
+          (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantUids) &&
           getAfter(/databases/$(database)/documents/games/$(gameId)).data.movesCount == incoming().ply;
 
         allow update: if isVerified() &&
@@ -852,11 +996,26 @@ service cloud.firestore {
           incoming().authorUid == request.auth.uid &&
           moveId == string(incoming().ply) &&
           incoming().createdAt == request.time &&
-          get(/databases/$(database)/documents/games/$(gameId)).data.isBotGame == true &&
-          get(/databases/$(database)/documents/games/$(gameId)).data.botId == 'dummy' &&
-          get(/databases/$(database)/documents/games/$(gameId)).data.status in ['active', 'checkmate', 'stalemate', 'draw'] &&
-          (request.auth.uid in get(/databases/$(database)/documents/games/$(gameId)).data.participantUids) &&
-          getAfter(/databases/$(database)/documents/games/$(gameId)).data.movesCount == incoming().ply;
+          exists(/databases/$(database)/documents/games/$(gameId)) &&
+          existsAfter(/databases/$(database)/documents/games/$(gameId)) &&
+          (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantUids) &&
+          getAfter(/databases/$(database)/documents/games/$(gameId)).data.movesCount == incoming().ply &&
+          (
+            (
+              get(/databases/$(database)/documents/games/$(gameId)).data.isBotGame == true &&
+              get(/databases/$(database)/documents/games/$(gameId)).data.botId == 'dummy' &&
+              get(/databases/$(database)/documents/games/$(gameId)).data.status in ['active', 'checkmate', 'stalemate', 'draw']
+            ) ||
+            (
+              (!('status' in get(/databases/$(database)/documents/games/$(gameId)).data) || get(/databases/$(database)/documents/games/$(gameId)).data.status == 'active') &&
+              existing().ply > (
+                ('movesCount' in get(/databases/$(database)/documents/games/$(gameId)).data &&
+                  get(/databases/$(database)/documents/games/$(gameId)).data.movesCount is number)
+                  ? safeInt(get(/databases/$(database)/documents/games/$(gameId)).data.movesCount)
+                  : 0
+              )
+            )
+          );
 
         allow delete: if isVerified() &&
           isValidEntityId(gameId) &&
@@ -874,7 +1033,11 @@ service cloud.firestore {
       match /messages/{messageId} {
         allow get, list: if isVerified() &&
           isValidEntityId(gameId) &&
-          (request.auth.uid in get(/databases/$(database)/documents/games/$(gameId)).data.participantUids);
+          (
+            (request.auth.uid in get(/databases/$(database)/documents/games/$(gameId)).data.participantUids) ||
+            get(/databases/$(database)/documents/games/$(gameId)).data.whiteUid == request.auth.uid ||
+            get(/databases/$(database)/documents/games/$(gameId)).data.blackUid == request.auth.uid
+          );
 
         allow create: if isVerified() &&
           isValidEntityId(gameId) &&

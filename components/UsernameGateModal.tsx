@@ -2,9 +2,10 @@
 
 import React, { useState } from 'react';
 import Image from 'next/image';
-import { LogIn, UserCheck } from 'lucide-react';
+import { Bot, LogIn, UserCheck } from 'lucide-react';
 import { BIOCHESS_LOGO } from '@/lib/brand';
 import type { UiDictionary } from '@/lib/i18n';
+import { getOfflineUiCopy } from '@/lib/local-chess';
 import type { WorldLocaleOption } from '@/lib/world-languages';
 import { LanguagePicker } from './LanguagePicker';
 
@@ -17,6 +18,7 @@ interface UsernameGateModalProps {
   connecting: boolean;
   onLocaleChange: (option: WorldLocaleOption) => void;
   onGoogleSignIn: () => void;
+  onPlayOffline?: () => void;
   onCreateProfile: (username: string) => void;
   onSwitchGoogleAccount: () => void;
   onClearError: () => void;
@@ -31,11 +33,13 @@ export function UsernameGateModal({
   connecting,
   onLocaleChange,
   onGoogleSignIn,
+  onPlayOffline,
   onCreateProfile,
   onSwitchGoogleAccount,
   onClearError,
 }: UsernameGateModalProps) {
   const [username, setUsername] = useState('');
+  const offlineCopy = getOfflineUiCopy(lang);
 
   function handleSubmitUsername(e: React.FormEvent) {
     e.preventDefault();
@@ -96,6 +100,17 @@ export function UsernameGateModal({
               <LogIn className="w-5 h-5" />
               <span>{connecting ? dict.connecting : dict.signInWithGoogle}</span>
             </button>
+
+            {onPlayOffline && (
+              <button
+                type="button"
+                onClick={onPlayOffline}
+                className="w-full mt-2.5 py-2.5 px-4 rounded-md bg-[#302E2B] hover:bg-[#3C3A36] border border-[#45433E] text-[#E5E4E2] text-sm font-bold transition-colors inline-flex items-center justify-center gap-2"
+              >
+                <Bot className="w-4 h-4 text-[#81B64C] shrink-0" />
+                <span>{offlineCopy.playOfflineBtn}</span>
+              </button>
+            )}
           </>
         ) : (
           <>

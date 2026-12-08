@@ -30,6 +30,7 @@ import {
   translateEndReason,
   type UiDictionary,
 } from '@/lib/i18n';
+import { getOfflineUiCopy } from '@/lib/local-chess';
 import { ChessBoard } from './ChessBoard';
 import { ChessPiece } from './ChessPiece';
 import { ChessTitleBadge } from './ChessTitleBadge';
@@ -41,6 +42,8 @@ interface LobbyViewProps {
   myProfile: PlayerSummary;
   dict: UiDictionary;
   lang?: string;
+  isOfflineGuest?: boolean;
+  onRequestGoogleLogin?: () => void;
   activeTab: LobbyTab;
   onTabChange: (tab: LobbyTab) => void;
   onlinePlayers: PlayerSummary[];
@@ -66,6 +69,8 @@ export function LobbyView({
   myProfile,
   dict,
   lang,
+  isOfflineGuest = false,
+  onRequestGoogleLogin,
   activeTab,
   onTabChange,
   onlinePlayers,
@@ -142,6 +147,10 @@ export function LobbyView({
 
   function handleSearchPlayers() {
     if (isSearchingPlayers) return;
+    if (isOfflineGuest) {
+      onRequestGoogleLogin?.();
+      return;
+    }
     onClearChallengeError?.();
     setNoActivePlayersNotice(false);
     setIsSearchingPlayers(true);
@@ -459,6 +468,21 @@ export function LobbyView({
                       ))}
                     </div>
                   </div>
+
+                  {isOfflineGuest && (
+                    <div className="text-xs text-[#DAD9D7] bg-[#21201D] border border-[#3C3A36] rounded px-3 py-2.5 flex items-center justify-between gap-2">
+                      <span>{getOfflineUiCopy(lang).onlinePvpRequiresLogin}</span>
+                      {onRequestGoogleLogin && (
+                        <button
+                          type="button"
+                          onClick={onRequestGoogleLogin}
+                          className="px-2.5 py-1 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-xs font-bold shrink-0 whitespace-nowrap"
+                        >
+                          {dict.signInWithGoogle}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {challengeError && (
                     <p className="text-xs text-red-200 bg-red-950/60 border border-red-500/40 rounded px-3 py-2">

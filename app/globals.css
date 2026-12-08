@@ -2,6 +2,11 @@
 @import "tw-animate-css";
 
 @layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
   html {
     color-scheme: dark;
     background-color: #302e2b;

@@ -267,6 +267,9 @@ export interface UiDictionary {
   coachReadGameError: string;
   coachInvalidPgnError: string;
   coachAnalysisError: string;
+  coachEngineArrowsBtn: string;
+  coachDrawArrowsBtn: string;
+  coachThinking: string;
   // Errors
   errPopupBlocked: string;
   errUnauthorizedDomain: string;
@@ -279,6 +282,7 @@ export interface UiDictionary {
   errMoveGameEnded: string;
   errMoveServer: string;
   errMoveSync: string;
+  errResignFailed: string;
   errRematchFailed: string;
   installAppBtn: string;
   installIosTitle: string;
@@ -565,6 +569,9 @@ const IT: UiDictionary = {
   coachReadGameError: 'Errore durante la lettura della partita.',
   coachInvalidPgnError: 'PGN non valido o illeggibile. Impossibile avviare la revisione.',
   coachAnalysisError: 'Errore durante analisi partita.',
+  coachEngineArrowsBtn: 'Frecce analisi',
+  coachDrawArrowsBtn: 'Disegna frecce',
+  coachThinking: 'Il Coach sta analizzando la domanda...',
   errPopupBlocked:
     'Il browser ha bloccato il popup di Google. Consenti i popup per questo sito e riprova.',
   errUnauthorizedDomain:
@@ -579,6 +586,7 @@ const IT: UiDictionary = {
   errMoveGameEnded: 'Partita già terminata.',
   errMoveServer: 'Errore del server durante il salvataggio della mossa.',
   errMoveSync: 'Errore di sincronizzazione: stato della scacchiera aggiornato.',
+  errResignFailed: 'Impossibile completare l’abbandono sul server. Riprova.',
   errRematchFailed: 'Impossibile avviare la rivincita al momento{reason}. Riprova.',
   installAppBtn: 'Install Game',
   installIosTitle: 'Installa BioChess sul Telefono',
@@ -867,6 +875,9 @@ const EN: UiDictionary = {
   coachReadGameError: 'Error while reading game data.',
   coachInvalidPgnError: 'Invalid or unreadable PGN. Unable to start review.',
   coachAnalysisError: 'Error while analyzing the game.',
+  coachEngineArrowsBtn: 'Analysis arrows',
+  coachDrawArrowsBtn: 'Draw arrows',
+  coachThinking: 'Coach is thinking...',
   errPopupBlocked:
     'The browser blocked the Google sign-in popup. Allow popups for this site and try again.',
   errUnauthorizedDomain:
@@ -881,6 +892,7 @@ const EN: UiDictionary = {
   errMoveGameEnded: 'Game has already finished.',
   errMoveServer: 'Server error while saving the move.',
   errMoveSync: 'Synchronization error: board state was already updated.',
+  errResignFailed: 'Could not complete resignation on the server. Please retry.',
   errRematchFailed: 'Unable to start rematch right now{reason}. Please try again.',
   installAppBtn: 'Install Game',
   installIosTitle: 'Install BioChess on Phone Home Screen',
@@ -1181,6 +1193,7 @@ const ES: UiDictionary = {
   errMoveGameEnded: 'La partida ya ha terminado.',
   errMoveServer: 'Error del servidor al guardar la jugada.',
   errMoveSync: 'Error de sincronización: el tablero ya se actualizó.',
+  errResignFailed: 'No se pudo completar la rendición en el servidor. Inténtalo de nuevo.',
   errRematchFailed: 'No se puede iniciar la revancha ahora{reason}. Inténtalo de nuevo.',
 };
 
@@ -1428,6 +1441,7 @@ const FR: UiDictionary = {
   errMoveGameEnded: 'La partie est déjà terminée.',
   errMoveServer: 'Erreur du serveur lors de l’enregistrement du coup.',
   errMoveSync: 'Erreur de synchronisation : l’échiquier a déjà été mis à jour.',
+  errResignFailed: 'Impossible de finaliser l’abandon sur le serveur. Réessayez.',
   errRematchFailed: 'Impossible de lancer la revanche pour l’instant{reason}. Réessayez.',
 };
 
@@ -1674,6 +1688,7 @@ const DE: UiDictionary = {
   errMoveGameEnded: 'Partie ist bereits beendet.',
   errMoveServer: 'Serverfehler beim Speichern des Zugs.',
   errMoveSync: 'Synchronisierungsfehler: Brettstatus wurde bereits aktualisiert.',
+  errResignFailed: 'Aufgabe konnte auf dem Server nicht gespeichert werden. Bitte erneut versuchen.',
   errRematchFailed: 'Revanche derzeit nicht möglich{reason}. Bitte erneut versuchen.',
 };
 
@@ -1917,6 +1932,7 @@ const PT: UiDictionary = {
   errMoveGameEnded: 'A partida já terminou.',
   errMoveServer: 'Erro no servidor ao salvar o lance.',
   errMoveSync: 'Erro de sincronização: o tabuleiro já foi atualizado.',
+  errResignFailed: 'Não foi possível concluir a desistência no servidor. Tente novamente.',
   errRematchFailed: 'Não foi possível iniciar a revanche agora{reason}. Tente novamente.',
 };
 
@@ -2140,6 +2156,7 @@ const RU: UiDictionary = {
   errMoveGameEnded: 'Партия уже завершена.',
   errMoveServer: 'Ошибка сервера при сохранении хода.',
   errMoveSync: 'Ошибка синхронизации: позиция уже обновлена.',
+  errResignFailed: 'Не удалось зафиксировать сдачу на сервере. Повторите попытку.',
 };
 
 const ZH: UiDictionary = {
@@ -2361,6 +2378,7 @@ const ZH: UiDictionary = {
   errMoveGameEnded: '对局已结束。',
   errMoveServer: '保存着法时发生服务器错误。',
   errMoveSync: '同步错误：棋盘状态已被更新。',
+  errResignFailed: '无法在服务器上完成认输，请重试。',
 };
 
 const JA: UiDictionary = {
@@ -2583,6 +2601,7 @@ const JA: UiDictionary = {
   errMoveGameEnded: '対局はすでに終了しています。',
   errMoveServer: '手の保存中にサーバーエラーが発生しました。',
   errMoveSync: '同期エラー：盤面がすでに更新されています。',
+  errResignFailed: 'サーバーで投了を完了できませんでした。もう一度お試しください。',
 };
 
 const KO: UiDictionary = {
@@ -2805,6 +2824,7 @@ const KO: UiDictionary = {
   errMoveGameEnded: '대국이 이미 종료되었습니다.',
   errMoveServer: '수 저장 중 서버 오류가 발생했습니다.',
   errMoveSync: '동기화 오류: 보드 상태가 이미 업데이트되었습니다.',
+  errResignFailed: '서버에서 기권을 완료할 수 없습니다. 다시 시도해 주세요.',
 };
 
 const AR: UiDictionary = {
@@ -3027,6 +3047,7 @@ const AR: UiDictionary = {
   errMoveGameEnded: 'انتهت المباراة بالفعل.',
   errMoveServer: 'خطأ في الخادم أثناء حفظ النقلة.',
   errMoveSync: 'خطأ في المزامنة: تم تحديث الرقعة بالفعل.',
+  errResignFailed: 'تعذر إتمام الاستسلام على الخادم. يرجى المحاولة مرة أخرى.',
 };
 
 const DICTIONARIES: Record<SupportedUiLang, UiDictionary> = {

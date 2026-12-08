@@ -5,11 +5,14 @@ import { Chess } from 'chess.js';
 import { motion } from 'motion/react';
 import {
   ArrowLeft,
+  ArrowUpRight,
   BookOpen,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  EyeOff,
   FileUp,
   GraduationCap,
   HelpCircle,
@@ -20,6 +23,7 @@ import {
   Send,
   Sparkles,
   Target,
+  Trash2,
   TrendingUp,
   Upload,
 } from 'lucide-react';
@@ -46,7 +50,7 @@ import {
 } from '@/lib/coach-engine';
 import { getUiDict, type UiDictionary } from '@/lib/i18n';
 import { soundFX } from '@/lib/sound';
-import { ChessBoard, type BoardArrow } from './ChessBoard';
+import { ChessBoard, type BoardArrow, type BoardHighlight } from './ChessBoard';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -225,6 +229,9 @@ export function CoachReviewStudio({
   const [focusedPly, setFocusedPly] = useState<number>(0);
   const [boardState, setBoardState] = useState<'before_move' | 'after_move'>('after_move');
   const [showBestArrow, setShowBestArrow] = useState<boolean>(true);
+  const [arrowMode, setArrowMode] = useState<boolean>(false);
+  const [userArrows, setUserArrows] = useState<BoardArrow[]>([]);
+  const [userHighlights, setUserHighlights] = useState<BoardHighlight[]>([]);
   const [quizTargetPly, setQuizTargetPly] = useState<number>(-1);
   const [lastStudentAttempt, setLastStudentAttempt] = useState<StudentAttemptEvaluation | null>(null);
   const [flipped, setFlipped] = useState(false);
@@ -234,6 +241,7 @@ export function CoachReviewStudio({
 
   const [chatEntries, setChatEntries] = useState<CoachChatEntry[]>([]);
   const [chatInput, setChatInput] = useState('');
+  const [isCoachThinking, setIsCoachThinking] = useState(false);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const activeRunIdRef = useRef<number>(0);
@@ -275,7 +283,6 @@ export function CoachReviewStudio({
         setFocusedPly(data.focusPly);
         setBoardState(data.boardState === 'before_move' ? 'before_move' : 'after_move');
       }
-      setShowBestArrow(Boolean(data.showBestArrow));
       if (
         typeof data.quizTargetPly === 'number' &&
         data.quizTargetPly >= 0 &&
@@ -283,7 +290,6 @@ export function CoachReviewStudio({
       ) {
         setQuizTargetPly(data.quizTargetPly);
         setBoardState('before_move');
-        setShowBestArrow(false);
       } else {
         setQuizTargetPly(-1);
       }
@@ -299,9 +305,13 @@ export function CoachReviewStudio({
       setProgress({ done: 0, total: parsed.rawMoves.length });
       setAnalysis(null);
       setChatEntries([]);
+      setIsCoachThinking(false);
       setVariation(null);
       setLastStudentAttempt(null);
       setQuizTargetPly(-1);
+      setUserArrows([]);
+      setUserHighlights([]);
+      setShowBestArrow(true);
       setRightTab('coach');
 
       try {
@@ -450,11 +460,41 @@ export function CoachReviewStudio({
       const fen = variation.fens[variation.stepIndex] || variation.fens[0];
       const meta =
         variation.stepIndex > 0 ? variation.movesMeta[variation.stepIndex - 1] : null;
+      const arrows: BoardArrow[] = [];
+      if (showBestArrow) {
+        const currentVarArrow =
+          variation.stepIndex > 0
+            ? variation.movesMeta[variation.stepIndex - 1]
+            : variation.movesMeta[0];
+        if (currentVarArrow) {
+          arrows.push({
+            from: currentVarArrow.from,
+            to: currentVarArrow.to,
+            color: 'green',
+          });
+        }
+        const nextVarArrow =
+          variation.stepIndex > 0 && variation.stepIndex < variation.movesMeta.length
+            ? variation.movesMeta[variation.stepIndex]
+            : null;
+        if (
+          nextVarArrow &&
+          (!currentVarArrow ||
+            nextVarArrow.from !== currentVarArrow.from ||
+            nextVarArrow.to !== currentVarArrow.to)
+        ) {
+          arrows.push({
+            from: nextVarArrow.from,
+            to: nextVarArrow.to,
+            color: 'blue',
+          });
+        }
+      }
       return {
         fen,
         activeMoveCount: undefined as number | undefined,
         lastMove: meta ? { from: meta.from, to: meta.to } : null,
-        arrows: [] as BoardArrow[],
+        arrows,
       };
     }
 
@@ -523,15 +563,33 @@ export function CoachReviewStudio({
     const isQuizHere = quizTargetPly === focusedMove.ply;
     const effectiveState = isQuizHere ? 'before_move' : boardState;
 
+    const pushFollowUpArrow = (arrows: BoardArrow[], startFen: string, firstSan: string, secondSan?: string) => {
+      if (!secondSan) return;
+      try {
+        const ch = new Chess(startFen);
+        const first = ch.move(firstSan);
+        if (!first) return;
+        const second = ch.move(secondSan);
+        if (!second) return;
+        if (!arrows.some((a) => a.from === second.from && a.to === second.to)) {
+          arrows.push({ from: second.from, to: second.to, color: 'blue' });
+        }
+      } catch {
+        // ignore invalid follow-up PV SAN
+      }
+    };
+
     if (effectiveState === 'before_move') {
       const prevMove = focusedMove.ply > 0 ? analysis.moves[focusedMove.ply - 1] : null;
       const arrows: BoardArrow[] = [];
       if (!isQuizHere && showBestArrow) {
-        arrows.push({
-          from: focusedMove.bestMoveFrom,
-          to: focusedMove.bestMoveTo,
-          color: 'green',
-        });
+        if (focusedMove.bestMoveFrom && focusedMove.bestMoveTo) {
+          arrows.push({
+            from: focusedMove.bestMoveFrom,
+            to: focusedMove.bestMoveTo,
+            color: 'green',
+          });
+        }
         if (
           focusedMove.bestMoveSan !== focusedMove.san &&
           (focusedMove.classification === 'mistake' ||
@@ -543,6 +601,8 @@ export function CoachReviewStudio({
             to: focusedMove.to,
             color: 'red',
           });
+        } else if (focusedMove.bestPvSan.length >= 2) {
+          pushFollowUpArrow(arrows, focusedMove.fenBefore, focusedMove.bestMoveSan, focusedMove.bestPvSan[1]);
         }
       }
       return {
@@ -554,18 +614,34 @@ export function CoachReviewStudio({
     }
 
     const arrows: BoardArrow[] = [];
-    if (
-      showBestArrow &&
-      focusedMove.bestMoveSan !== focusedMove.san &&
-      (focusedMove.classification === 'mistake' ||
-        focusedMove.classification === 'blunder' ||
-        focusedMove.classification === 'missed_win')
-    ) {
-      arrows.push({
-        from: focusedMove.bestMoveFrom,
-        to: focusedMove.bestMoveTo,
-        color: 'green',
-      });
+    if (!isQuizHere && showBestArrow) {
+      if (focusedMove.bestMoveSan !== focusedMove.san && focusedMove.bestMoveFrom && focusedMove.bestMoveTo) {
+        arrows.push({
+          from: focusedMove.bestMoveFrom,
+          to: focusedMove.bestMoveTo,
+          color: 'green',
+        });
+        if (
+          focusedMove.classification === 'mistake' ||
+          focusedMove.classification === 'blunder' ||
+          focusedMove.classification === 'missed_win'
+        ) {
+          arrows.push({
+            from: focusedMove.from,
+            to: focusedMove.to,
+            color: 'orange',
+          });
+        }
+      } else if (focusedMove.bestMoveFrom && focusedMove.bestMoveTo) {
+        arrows.push({
+          from: focusedMove.bestMoveFrom,
+          to: focusedMove.bestMoveTo,
+          color: 'green',
+        });
+        if (focusedMove.bestPvSan.length >= 2) {
+          pushFollowUpArrow(arrows, focusedMove.fenBefore, focusedMove.bestMoveSan, focusedMove.bestPvSan[1]);
+        }
+      }
     }
 
     return {
@@ -579,6 +655,30 @@ export function CoachReviewStudio({
       arrows,
     };
   }, [analysis, focusedMove, boardState, showBestArrow, quizTargetPly, variation, lastStudentAttempt]);
+
+  const mergedBoardArrows = useMemo<BoardArrow[]>(() => {
+    const out: BoardArrow[] = [...boardView.arrows];
+    for (const ua of userArrows) {
+      if (!out.some((a) => a.from === ua.from && a.to === ua.to && a.color === ua.color)) {
+        out.push(ua);
+      }
+    }
+    return out;
+  }, [boardView.arrows, userArrows]);
+
+  const handleBoardArrowsChange = useCallback(
+    (nextArrows: BoardArrow[]) => {
+      // Preserve engine arrows and user-drawn review arrows on accidental board clicks when engine arrows are active
+      if (nextArrows.length === 0 && boardView.arrows.length > 0 && !arrowMode) {
+        return;
+      }
+      const nextUser = nextArrows.filter(
+        (na) => !boardView.arrows.some((ea) => ea.from === na.from && ea.to === na.to && ea.color === na.color)
+      );
+      setUserArrows(nextUser);
+    },
+    [boardView.arrows, arrowMode]
+  );
 
   const evalSnapshot = useMemo(() => {
     if (!focusedMove) return { label: '0.0', whitePct: 50 };
@@ -612,7 +712,6 @@ export function CoachReviewStudio({
     setQuizTargetPly(-1);
     setFocusedPly(clamped);
     setBoardState(mode);
-    setShowBestArrow(true);
     const m = analysis.moves[clamped];
     if (m && mode === 'after_move') {
       playSoundForSan(m.san, m.captured);
@@ -697,7 +796,7 @@ export function CoachReviewStudio({
     applyCoachResponse(analysis, feedback, { preserveAttempt: true });
   }
 
-  function handleSendChat(rawText: string) {
+  async function handleSendChat(rawText: string) {
     if (!analysis) return;
     const clean = rawText.trim();
     if (!clean) return;
@@ -708,7 +807,8 @@ export function CoachReviewStudio({
       role: 'student',
       text: clean,
     };
-    setChatEntries((prev) => [...prev, studentEntry]);
+    const nextHistory = [...chatEntries, studentEntry];
+    setChatEntries(nextHistory);
 
     const lower = clean.toLowerCase();
     const isVariationAsk =
@@ -745,6 +845,138 @@ export function CoachReviewStudio({
       return;
     }
 
+    // Immediate local execution for explicit board navigation/quiz UI commands
+    const isDirectUiAction =
+      lower === dict.coachShowSolutionAsk.toLowerCase() ||
+      lower === dict.coachNextDecisiveChip.toLowerCase() ||
+      lower === dict.coachStrengthsWeaknessesChip.toLowerCase() ||
+      lower.startsWith('mostrami la soluzione') ||
+      lower.startsWith('show me the best solution') ||
+      lower.startsWith('prossimo momento decisivo') ||
+      lower.startsWith('next key moment') ||
+      lower.startsWith('passa al prossimo momento') ||
+      lower.startsWith('riprovare') ||
+      lower.startsWith('retry');
+
+    if (isDirectUiAction) {
+      const reply = handleDeterministicCoachQuestion({
+        question: clean,
+        analysis,
+        focusedPly,
+        quizTargetPly,
+        playerElo: myElo,
+        lang,
+        boardState,
+      });
+      applyCoachResponse(analysis, reply);
+      return;
+    }
+
+    const runIdAtSend = activeRunIdRef.current;
+    setIsCoachThinking(true);
+    try {
+      const windowStart = Math.max(0, focusedPly - 8);
+      const windowEnd = Math.min(analysis.moves.length, focusedPly + 5);
+      const recentMoves = analysis.moves.slice(windowStart, windowEnd).map((m) => ({
+        moveNumber: m.moveNumber,
+        color: m.color,
+        san: m.san,
+        classification: m.classification,
+        bestMoveSan: m.bestMoveSan,
+        cpLoss: m.cpLoss,
+      }));
+      const myStats = analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
+      const oppStats = analysis.playerColor === 'w' ? analysis.blackStats : analysis.whiteStats;
+
+      const res = await fetch('/api/coach-chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: clean,
+          lang,
+          playerElo: myElo,
+          boardState,
+          currentFen: boardView.fen,
+          isQuizActive,
+          analysisSummary: {
+            whiteUsername: analysis.whiteUsername,
+            blackUsername: analysis.blackUsername,
+            playerColor: analysis.playerColor,
+            openingEco: analysis.openingEco,
+            openingName: translateOpeningName(analysis.openingName, lang),
+            resultLabel: analysis.resultLabel,
+            whiteAccuracy: analysis.whiteStats.accuracyPct,
+            blackAccuracy: analysis.blackStats.accuracyPct,
+            whiteMistakes: analysis.playerColor === 'w' ? myStats.mistake : oppStats.mistake,
+            whiteBlunders: analysis.playerColor === 'w' ? myStats.blunder : oppStats.blunder,
+            blackMistakes: analysis.playerColor === 'b' ? myStats.mistake : oppStats.mistake,
+            blackBlunders: analysis.playerColor === 'b' ? myStats.blunder : oppStats.blunder,
+          },
+          focusedMove: focusedMove
+            ? {
+                ply: focusedMove.ply,
+                moveNumber: focusedMove.moveNumber,
+                color: focusedMove.color,
+                san: focusedMove.san,
+                bestMoveSan: focusedMove.bestMoveSan,
+                classification: focusedMove.classification,
+                cpLoss: focusedMove.cpLoss,
+                evalBeforeWhiteCp: focusedMove.evalBeforeWhiteCp,
+                evalAfterWhiteCp: focusedMove.evalAfterWhiteCp,
+                mateBefore: focusedMove.mateBefore,
+                mateAfter: focusedMove.mateAfter,
+                bestPvSan: focusedMove.bestPvSan.slice(0, 6),
+                playedPvSan: focusedMove.playedPvSan.slice(0, 5),
+                tacticalNote: focusedMove.tacticalNote,
+              }
+            : null,
+          recentMoves,
+          keyMoments: analysis.decisiveMoments.slice(0, 10).map((m) => ({
+            ply: m.ply,
+            moveNumber: m.moveNumber,
+            color: m.color,
+            san: m.san,
+            bestMoveSan: m.bestMoveSan,
+            classification: m.classification,
+            cpLoss: m.cpLoss,
+          })),
+          chatHistory: nextHistory.slice(-6).map((h) => ({
+            role: h.role,
+            text: h.text,
+          })),
+        }),
+      });
+
+      if (activeRunIdRef.current !== runIdAtSend) return;
+
+      if (res.ok) {
+        const data = (await res.json()) as { ok?: boolean; message?: string };
+        if (data.ok && typeof data.message === 'string' && data.message.trim()) {
+          setChatEntries((prev) => [
+            ...prev,
+            {
+              id: `coach_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              role: 'coach',
+              text: data.message!.trim(),
+              suggestedReplies: [
+                dict.coachNextDecisiveChip,
+                dict.coachStrengthsWeaknessesChip,
+              ],
+              focusPly: focusedMove?.ply,
+            },
+          ]);
+          return;
+        }
+      }
+    } catch {
+      // Fallback handled cleanly below
+    } finally {
+      if (activeRunIdRef.current === runIdAtSend) {
+        setIsCoachThinking(false);
+      }
+    }
+
+    if (activeRunIdRef.current !== runIdAtSend) return;
     const reply = handleDeterministicCoachQuestion({
       question: clean,
       analysis,
@@ -752,6 +984,7 @@ export function CoachReviewStudio({
       quizTargetPly,
       playerElo: myElo,
       lang,
+      boardState,
     });
     applyCoachResponse(analysis, reply);
   }
@@ -759,7 +992,7 @@ export function CoachReviewStudio({
   function handleAskCoachAboutFocusedMove() {
     if (!analysis || !focusedMove) return;
     setRightTab('coach');
-    handleSendChat(
+    void handleSendChat(
       `${dict.coachExplainMoveAsk} ${focusedMove.moveNumber}${focusedMove.color === 'w' ? '.' : '...'} ${focusedMove.san}`
     );
   }
@@ -1125,7 +1358,11 @@ export function CoachReviewStudio({
                 canInteract={isQuizActive}
                 playerColor={isQuizActive && focusedMove ? focusedMove.color : null}
                 lastMove={boardView.lastMove}
-                arrows={boardView.arrows}
+                arrowMode={arrowMode}
+                arrows={mergedBoardArrows}
+                highlights={userHighlights}
+                onArrowsChange={handleBoardArrowsChange}
+                onHighlightsChange={setUserHighlights}
                 lang={lang}
                 onMove={handleStudentQuizMove}
               />
@@ -1263,7 +1500,47 @@ export function CoachReviewStudio({
                   </button>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowBestArrow((s) => !s)}
+                    title={dict.coachEngineArrowsBtn}
+                    className={`px-2 py-1 rounded text-[11px] font-bold border inline-flex items-center gap-1 transition-colors ${
+                      showBestArrow
+                        ? 'bg-[#2B3424] border-[#81B64C]/70 text-[#81B64C]'
+                        : 'bg-[#302E2B] border-[#3C3A36] text-[#9E9D9A] hover:text-white'
+                    }`}
+                  >
+                    {showBestArrow ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    <span className="hidden sm:inline">{dict.coachEngineArrowsBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArrowMode((a) => !a)}
+                    title={dict.arrowsTooltip}
+                    className={`px-2 py-1 rounded text-[11px] font-bold border inline-flex items-center gap-1 transition-colors ${
+                      arrowMode
+                        ? 'bg-[#3C3A36] border-[#F5A84B] text-[#F5A84B]'
+                        : 'bg-[#302E2B] border-[#3C3A36] text-[#BABABA] hover:text-white'
+                    }`}
+                  >
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{dict.coachDrawArrowsBtn}</span>
+                  </button>
+                  {(userArrows.length > 0 || userHighlights.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserArrows([]);
+                        setUserHighlights([]);
+                      }}
+                      title={dict.clearArrowsLabel}
+                      aria-label={dict.clearArrowsLabel}
+                      className="p-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#BABABA] hover:text-white"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   {focusedMove && focusedMove.bestMoveSan !== focusedMove.san && !isQuizActive && (
                     <button
                       type="button"
@@ -1382,7 +1659,7 @@ export function CoachReviewStudio({
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleSendChat(dict.coachShowSolutionAsk)}
+                    onClick={() => void handleSendChat(dict.coachShowSolutionAsk)}
                     className="px-2 py-1 rounded bg-[#21201D] hover:bg-[#3C3A36] text-[11px] font-bold text-[#81B64C] shrink-0"
                   >
                     {dict.coachShowSolution}
@@ -1438,13 +1715,14 @@ export function CoachReviewStudio({
                     {entry.role === 'coach' &&
                       entry.suggestedReplies &&
                       entry.suggestedReplies.length > 0 &&
-                      entry.id === chatEntries[chatEntries.length - 1]?.id && (
+                      entry.id === chatEntries[chatEntries.length - 1]?.id &&
+                      !isCoachThinking && (
                         <div className="flex flex-wrap gap-1.5 mt-2">
                           {entry.suggestedReplies.map((reply) => (
                             <button
                               key={reply}
                               type="button"
-                              onClick={() => handleSendChat(reply)}
+                              onClick={() => void handleSendChat(reply)}
                               className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#45433E] text-[11px] font-semibold text-[#DAD9D7] text-left transition-colors"
                             >
                               {reply}
@@ -1454,6 +1732,14 @@ export function CoachReviewStudio({
                       )}
                   </motion.div>
                 ))}
+                {isCoachThinking && (
+                  <div className="flex items-start">
+                    <div className="rounded-md px-3.5 py-2.5 text-xs bg-[#21201D] border border-[#3C3A36] text-[#BABABA] inline-flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 text-[#81B64C] animate-spin" />
+                      <span>{dict.coachThinking}</span>
+                    </div>
+                  </div>
+                )}
                 <div ref={chatEndRef} />
               </div>
 
@@ -1461,7 +1747,7 @@ export function CoachReviewStudio({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleSendChat(chatInput);
+                  void handleSendChat(chatInput);
                 }}
                 className="p-2.5 bg-[#21201D] border-t border-[#3C3A36] flex items-center gap-2"
               >
@@ -1474,7 +1760,7 @@ export function CoachReviewStudio({
                 />
                 <button
                   type="submit"
-                  disabled={!chatInput.trim()}
+                  disabled={!chatInput.trim() || isCoachThinking}
                   className="px-3 py-2 rounded bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-40 text-white"
                   aria-label={dict.coachSendAria}
                 >

@@ -1517,6 +1517,434 @@ export function generateMoveExplanation(
   };
 }
 
+function answerCoachQuestionLocally(params: {
+  question: string;
+  analysis: FullGameAnalysis;
+  curMove: AnalyzedMove;
+  boardState: 'before_move' | 'after_move';
+  quizTargetPly: number;
+  playerElo: number;
+  lang?: string;
+}): CoachNarrativeResponse {
+  const { question, analysis, curMove, boardState, quizTargetPly, playerElo, lang } = params;
+  const { pack, pieces } = getPack(lang);
+  const normLang = normalizeUiLang(lang);
+  const isIt = normLang === 'it';
+  const q = question.toLowerCase().trim();
+  const fen = boardState === 'before_move' ? curMove.fenBefore : curMove.fenAfter;
+  const moveLabel = `${curMove.moveNumber}${curMove.color === 'w' ? '.' : '...'} ${curMove.san}`;
+  const isQuizLockedHere = quizTargetPly >= 0 && quizTargetPly === curMove.ply;
+
+  // A. Specific move number or SAN mentioned in the question (e.g. "mossa 12", "14. Qf3", "perché Nc6", "move 7")
+  const moveNumMatch = q.match(/\b(?:mossa|move|jugada|coup|zug|lance|ход|手|수)\s*#?\s*(\d{1,3})\b|\b(\d{1,3})\s*\./i);
+  if (moveNumMatch) {
+    const reqNum = Number(moveNumMatch[1] || moveNumMatch[2]);
+    const matching = analysis.moves.filter((m) => m.moveNumber === reqNum);
+    if (matching.length > 0) {
+      const target =
+        matching.find((m) => m.color === analysis.playerColor) || matching[0];
+      return {
+        ...generateMoveExplanation(target, playerElo, analysis, 'explain', lang),
+        showBestArrow: true,
+      };
+    }
+  }
+
+  // B. Specific SAN token lookup in the game (excluding casual pronouns/words)
+  const tokens = question.trim().split(/[\s,?!.;:()]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (tok.length >= 2 && tok.length <= 7 && /^[KQRBNOa-h][a-h1-8x+=#O-]*$/.test(tok)) {
+      const found = analysis.moves.find(
+        (m) =>
+          m.san.replace(/[+#]/g, '').toLowerCase() === tok.replace(/[+#]/g, '').toLowerCase()
+      );
+      if (found && found.ply !== curMove.ply) {
+        return {
+          ...generateMoveExplanation(found, playerElo, analysis, 'explain', lang),
+          showBestArrow: true,
+        };
+      }
+    }
+  }
+
+  // C. Specific square inspection (e.g. "cosa succede in e4", "casa d5", "piece on c7")
+  const sqMatches = Array.from(q.matchAll(/\b([a-h][1-8])\b/g)).map((m) => m[1] as Square);
+  if (
+    sqMatches.length > 0 &&
+    (q.includes('casa') ||
+      q.includes('casella') ||
+      q.includes('square') ||
+      q.includes('su ') ||
+      q.includes('in ') ||
+      q.includes('on ') ||
+      q.includes('attacc') ||
+      q.includes('difes') ||
+      q.includes('defend') ||
+      q.includes('attack') ||
+      q.includes('pezzo') ||
+      q.includes('piece') ||
+      q.includes('controll'))
+  ) {
+    try {
+      const ch = new Chess(fen);
+      const sq = sqMatches[0];
+      const occ = ch.get(sq);
+      const wAtk = ch.attackers(sq, 'w');
+      const bAtk = ch.attackers(sq, 'b');
+      const occDesc = occ
+        ? `${occ.color === 'w' ? (isIt ? 'Bianco' : 'White') : isIt ? 'Nero' : 'Black'} (${pieces[occ.type]})`
+        : isIt
+          ? 'vuota'
+          : 'empty';
+      const msg = isIt
+        ? `Sulla casa **${sq}** (posizione dopo ${moveLabel}): c'è ${occDesc}. È controllata/attaccata da **${wAtk.length}** pezzi bianchi${wAtk.length ? ` (${wAtk.join(', ')})` : ''} e da **${bAtk.length}** pezzi neri${bAtk.length ? ` (${bAtk.join(', ')})` : ''}.`
+        : `On square **${sq}** (at ${moveLabel}): ${occDesc}. It is targeted/defended by **${wAtk.length}** White piece(s)${wAtk.length ? ` (${wAtk.join(', ')})` : ''} and **${bAtk.length}** Black piece(s)${bAtk.length ? ` (${bAtk.join(', ')})` : ''}.`;
+      return {
+        message: msg,
+        focusPly: curMove.ply,
+        boardState,
+        showBestArrow: !isQuizLockedHere,
+        quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+        suggestedReplies: [pack.chips.explainThis, pack.chips.nextDecisive],
+      };
+    } catch {
+      // fall through
+    }
+  }
+
+  // D. Opponent mistakes / opponent play query
+  if (
+    q.includes('avversari') ||
+    q.includes('opponent') ||
+    q.includes('rival') ||
+    q.includes('adversaire') ||
+    q.includes('gegner')
+  ) {
+    const oppColor = analysis.playerColor === 'w' ? 'b' : 'w';
+    const oppErrors = analysis.moves
+      .filter((m) => m.color === oppColor && (m.classification === 'blunder' || m.classification === 'mistake' || m.classification === 'missed_win'))
+      .sort((a, b) => b.cpLoss - a.cpLoss);
+    if (oppErrors.length > 0) {
+      const top = oppErrors[0];
+      const lbl = `${top.moveNumber}${top.color === 'w' ? '.' : '...'} ${top.san}`;
+      const oppStats = oppColor === 'w' ? analysis.whiteStats : analysis.blackStats;
+      const msg = isIt
+        ? `Il tuo avversario ha chiuso con il **${oppStats.accuracyPct}%** di precisione (${oppStats.blunder} blunder, ${oppStats.mistake} errori). L'imprecisione più pesante è stata **${lbl}** (-${(top.cpLoss / 100).toFixed(1)}), dove la migliore era **${top.bestMoveSan}**.`
+        : `Your opponent finished with **${oppStats.accuracyPct}%** accuracy (${oppStats.blunder} blunders, ${oppStats.mistake} mistakes). Their biggest slip was **${lbl}** (-${(top.cpLoss / 100).toFixed(1)}), where **${top.bestMoveSan}** was best.`;
+      return {
+        message: msg,
+        focusPly: top.ply,
+        boardState: 'before_move',
+        showBestArrow: true,
+        quizTargetPly: -1,
+        suggestedReplies: [pack.chips.showVarMove(top.bestMoveSan), pack.chips.nextDecisive],
+      };
+    }
+  }
+
+  // E. Worst mistake / blunder list query
+  if (
+    q.includes('peggior') ||
+    q.includes('errore più') ||
+    q.includes('errori') ||
+    q.includes('blunder') ||
+    q.includes('worst') ||
+    q.includes('biggest mistake') ||
+    q.includes('sbagliato') ||
+    q.includes('persa') ||
+    q.includes('perso') ||
+    q.includes('persa la partita')
+  ) {
+    const myErrors = analysis.moves
+      .filter((m) => m.color === analysis.playerColor && m.cpLoss >= 60)
+      .sort((a, b) => b.cpLoss - a.cpLoss);
+    if (myErrors.length === 0) {
+      return {
+        message: isIt
+          ? `Non hai commesso errori gravi in questa partita! Il momento più delicato è stato solo **${moveLabel}** (-${(curMove.cpLoss / 100).toFixed(1)}).`
+          : `You made no major mistakes in this game! Your sharpest moment was **${moveLabel}** (-${(curMove.cpLoss / 100).toFixed(1)}).`,
+        focusPly: curMove.ply,
+        boardState,
+        showBestArrow: true,
+        quizTargetPly: -1,
+        suggestedReplies: [pack.chips.phaseSummary, pack.chips.bestMoveQuery],
+      };
+    }
+    const worst = myErrors[0];
+    const list = myErrors
+      .slice(0, 3)
+      .map((m) => `**${m.moveNumber}${m.color === 'w' ? '.' : '...'} ${m.san}** (-${(m.cpLoss / 100).toFixed(1)}, ${isIt ? 'meglio' : 'best'} **${m.bestMoveSan}**)`)
+      .join(' · ');
+    return {
+      message: isIt
+        ? `Ecco gli errori più costosi dalla tua parte: ${list}. Ho portato la scacchiera sul momento più critico (**${worst.moveNumber}${worst.color === 'w' ? '.' : '...'} ${worst.san}**): ${describeWhyMoveWasWrong(worst, playerElo, lang)}.`
+        : `Here are your costliest mistakes: ${list}. I focused the board on the most critical moment (**${worst.moveNumber}${worst.color === 'w' ? '.' : '...'} ${worst.san}**): ${describeWhyMoveWasWrong(worst, playerElo, lang)}.`,
+      focusPly: worst.ply,
+      boardState: 'before_move',
+      showBestArrow: !isQuizLockedHere,
+      quizTargetPly: -1,
+      suggestedReplies: [pack.chips.showVarMove(worst.bestMoveSan), pack.chips.explainThis],
+    };
+  }
+
+  // F. Threats, hanging pieces, checks, tactics in the current board position
+  if (
+    q.includes('minacc') ||
+    q.includes('threat') ||
+    q.includes('in presa') ||
+    q.includes('indifeso') ||
+    q.includes('hanging') ||
+    q.includes('tattic') ||
+    q.includes('tactic') ||
+    q.includes('rischi') ||
+    q.includes('pericol') ||
+    q.includes('scacc') ||
+    q.includes('check') ||
+    q.includes('cattur') ||
+    q.includes('captur') ||
+    q.includes('matto') ||
+    q.includes('mate')
+  ) {
+    try {
+      const ch = new Chess(fen);
+      const turnSide = ch.turn() === 'w' ? (isIt ? 'Bianco' : 'White') : isIt ? 'Nero' : 'Black';
+      const legal = ch.moves({ verbose: true });
+      const checks = legal.filter((m) => m.san.includes('+') || m.san.includes('#')).map((m) => m.san);
+      const captures = legal.filter((m) => Boolean(m.captured)).map((m) => m.san);
+      const hanging: string[] = [];
+      const b = ch.board();
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          const obj = b[r][c];
+          if (!obj || obj.type === 'k') continue;
+          const sq = `${'abcdefgh'[c]}${8 - r}` as Square;
+          const opp = obj.color === 'w' ? 'b' : 'w';
+          const atks = ch.attackers(sq, opp);
+          if (atks.length > 0 && ch.attackers(sq, obj.color).length === 0) {
+            hanging.push(`${pieces[obj.type]} ${isIt ? 'in' : 'on'} **${sq}**`);
+          }
+        }
+      }
+      const pvText = curMove.bestPvSan.slice(0, 4).join(' ');
+      const mateHint =
+        curMove.mateAfter && boardState === 'after_move'
+          ? isIt
+            ? `Attenzione: qui c'è **matto forzato in ${Math.abs(curMove.mateAfter)}**!`
+            : `Watch out: there is a **forced mate in ${Math.abs(curMove.mateAfter)}** here!`
+          : '';
+      const msg = isIt
+        ? `Analisi tattica immediata (muove il **${turnSide}**): ${mateHint ? `${mateHint} ` : ''}${hanging.length > 0 ? `Pezzi indifesi sotto attacco: ${hanging.slice(0, 3).join(', ')}. ` : 'Nessun pezzo maggiore completamente indifeso sotto attacco diretto. '}${checks.length > 0 ? `Scacchi disponibili: **${checks.slice(0, 4).join(', ')}**. ` : ''}${captures.length > 0 ? `Catture possibili: ${captures.slice(0, 4).join(', ')}. ` : ''}${!isQuizLockedHere && pvText ? `Linea principale del motore: **${pvText}**.` : ''}`
+        : `Immediate tactical scan (**${turnSide}** to move): ${mateHint ? `${mateHint} ` : ''}${hanging.length > 0 ? `Undefended pieces under attack: ${hanging.slice(0, 3).join(', ')}. ` : 'No major pieces left completely undefended under direct attack. '}${checks.length > 0 ? `Available checks: **${checks.slice(0, 4).join(', ')}**. ` : ''}${captures.length > 0 ? `Available captures: ${captures.slice(0, 4).join(', ')}. ` : ''}${!isQuizLockedHere && pvText ? `Engine main line: **${pvText}**.` : ''}`;
+      return {
+        message: msg.trim(),
+        focusPly: curMove.ply,
+        boardState,
+        showBestArrow: !isQuizLockedHere,
+        quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+        suggestedReplies: [pack.chips.showBestVar, pack.chips.nextDecisive],
+      };
+    } catch {
+      // fall through
+    }
+  }
+
+  // G. Plan / Strategy / What should I do next
+  if (
+    q.includes('piano') ||
+    q.includes('plan') ||
+    q.includes('idea') ||
+    q.includes('strateg') ||
+    q.includes('cosa faccio') ||
+    q.includes('what should') ||
+    q.includes('what do') ||
+    q.includes('migliorare la posizione') ||
+    q.includes('improve') ||
+    q.includes('perché') ||
+    q.includes('why')
+  ) {
+    if (curMove.bestMoveSan !== curMove.san && !isQuizLockedHere) {
+      return {
+        message: isIt
+          ? `Su **${moveLabel}**: ${describeWhyMoveWasWrong(curMove, playerElo, lang)}.\n\nIl piano migliore per il gioco era **${curMove.bestMoveSan}** (seguito da **${curMove.bestPvSan.slice(0, 4).join(' ') || curMove.bestMoveSan}**), mantenendo la valutazione a **${formatEvalText(curMove.evalBeforeWhiteCp, curMove.mateBefore, lang)}**.`
+          : `Regarding **${moveLabel}**: ${describeWhyMoveWasWrong(curMove, playerElo, lang)}.\n\nThe strongest plan was **${curMove.bestMoveSan}** (continuing **${curMove.bestPvSan.slice(0, 4).join(' ') || curMove.bestMoveSan}**), keeping the evaluation at **${formatEvalText(curMove.evalBeforeWhiteCp, curMove.mateBefore, lang)}**.`,
+        focusPly: curMove.ply,
+        boardState: 'before_move',
+        showBestArrow: true,
+        quizTargetPly: -1,
+        suggestedReplies: [pack.chips.showVarMove(curMove.bestMoveSan), pack.chips.nextDecisive],
+      };
+    }
+    try {
+      const ch = new Chess(fen);
+      const turn = ch.turn();
+      const rights = ch.getCastlingRights(turn);
+      const castleNote =
+        rights.k || rights.q
+          ? isIt
+            ? 'Hai ancora possibilità di arroccare per mettere al sicuro il Re e collegare le Torri.'
+            : 'You still retain castling rights to tuck your King away and connect rooks.'
+          : isIt
+            ? 'I Re hanno già definito la loro posizione: coordina i pezzi pesanti sulle colonne aperte.'
+            : 'Castling is resolved: focus on coordinating heavy pieces along open files.';
+      const pv = !isQuizLockedHere && curMove.bestPvSan.length > 0 ? curMove.bestPvSan.slice(0, 4).join(' ') : '';
+      return {
+        message: isIt
+          ? `In questa posizione (**${moveLabel}**), l'idea principale è migliorare i pezzi meno attivi e controllare il centro. ${castleNote}${pv ? ` Seguito suggerito dal motore: **${pv}**.` : ''}`
+          : `In this position (**${moveLabel}**), the key plan is activating your least active pieces and fighting for central squares. ${castleNote}${pv ? ` Engine continuation: **${pv}**.` : ''}`,
+        focusPly: curMove.ply,
+        boardState,
+        showBestArrow: !isQuizLockedHere,
+        quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+        suggestedReplies: [pack.chips.nextDecisive, pack.chips.strengthsWeaknesses],
+      };
+    } catch {
+      // fall through
+    }
+  }
+
+  // H. Evaluation / Material balance / Who is winning
+  if (
+    q.includes('vantaggio') ||
+    q.includes('chi sta') ||
+    q.includes('chi vince') ||
+    q.includes('winning') ||
+    q.includes('better') ||
+    q.includes('material') ||
+    q.includes('valutazion') ||
+    q.includes('eval') ||
+    q.includes('puntegg') ||
+    q.includes('score') ||
+    q.includes('pezzi') ||
+    q.includes('pieces')
+  ) {
+    try {
+      const ch = new Chess(fen);
+      const b = ch.board();
+      let wMat = 0;
+      let bMat = 0;
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          const obj = b[r][c];
+          if (!obj) continue;
+          const v = obj.type === 'k' ? 0 : PIECE_VALUES[obj.type];
+          if (obj.color === 'w') wMat += v;
+          else bMat += v;
+        }
+      }
+      const diff = wMat - bMat;
+      const cp = boardState === 'before_move' ? curMove.evalBeforeWhiteCp : curMove.evalAfterWhiteCp;
+      const mate = boardState === 'before_move' ? curMove.mateBefore : curMove.mateAfter;
+      const ev = formatEvalText(cp, mate, lang);
+      const matText =
+        diff === 0
+          ? isIt
+            ? 'Materiale pari'
+            : 'Material is equal'
+          : diff > 0
+            ? isIt
+              ? `Il Bianco è avanti di **+${diff}** punti di materiale`
+              : `White is ahead by **+${diff}** points of material`
+            : isIt
+              ? `Il Nero è avanti di **+${Math.abs(diff)}** punti di materiale`
+              : `Black is ahead by **+${Math.abs(diff)}** points of material`;
+      return {
+        message: isIt
+          ? `Valutazione alla mossa **${moveLabel}**: **${ev}**. ${matText} (Bianco ${wMat} vs Nero ${bMat}). ${curMove.tacticalNote}`
+          : `Evaluation at **${moveLabel}**: **${ev}**. ${matText} (White ${wMat} vs Black ${bMat}). ${curMove.tacticalNote}`,
+        focusPly: curMove.ply,
+        boardState,
+        showBestArrow: !isQuizLockedHere,
+        quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+        suggestedReplies: [pack.chips.explainThis, pack.chips.phaseSummary],
+      };
+    } catch {
+      // fall through
+    }
+  }
+
+  // I. Opening / Endgame / Phase questions
+  if (
+    q.includes('apertur') ||
+    q.includes('opening') ||
+    q.includes('teori') ||
+    q.includes('book') ||
+    q.includes('final') ||
+    q.includes('endgame')
+  ) {
+    const myStats = analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
+    const opName = translateOpeningName(analysis.openingName, lang);
+    return {
+      message: isIt
+        ? `Avete giocato **${analysis.openingEco} · ${opName}**. La tua precisione in apertura è stata del **${myStats.openingAcc}%**, nel mediogioco del **${myStats.middlegameAcc}%** e nel finale del **${myStats.endgameAcc}%**.`
+        : `The game featured **${analysis.openingEco} · ${opName}**. Your accuracy was **${myStats.openingAcc}%** in the opening, **${myStats.middlegameAcc}%** in the middlegame, and **${myStats.endgameAcc}%** in the endgame.`,
+      focusPly: curMove.ply,
+      boardState,
+      showBestArrow: !isQuizLockedHere,
+      quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+      suggestedReplies: [pack.chips.nextDecisive, pack.chips.analyzeWeaknesses],
+    };
+  }
+
+  // J. General chess concept definitions (pin, fork, skewer, tempo, gambit, en passant, castling)
+  const concepts: Array<{ keys: string[]; it: string; en: string }> = [
+    {
+      keys: ['inchiodat', 'pin'],
+      it: 'Un’**inchiodatura** si verifica quando un pezzo non può muoversi (inchiodatura assoluta sul Re) o non conviene che si muova perché esporrebbe un pezzo di maggior valore dietro di esso.',
+      en: 'A **pin** happens when a piece cannot move (absolute pin against the King) or would expose a more valuable piece behind it if it moved.',
+    },
+    {
+      keys: ['forchett', 'fork', 'attacco doppio'],
+      it: 'Una **forchetta** (o attacco doppio) è una mossa con cui un solo pezzo — spesso un Cavallo o un Pedone — attacca contemporaneamente due o più bersagli avversari.',
+      en: 'A **fork** is a single move that attacks two or more enemy pieces at the same time — Knights and Pawns are especially tricky at this.',
+    },
+    {
+      keys: ['en passant', 'presa al varco'],
+      it: 'L’**en passant** consente a un pedone sulla 5ª traversa (4ª per il Nero) di catturare un pedone avversario adiacente appena avanzato di due case, come se fosse avanzato di una sola casa (solo alla mossa subito successiva).',
+      en: '**En passant** lets a pawn on the 5th rank (4th for Black) capture an adjacent enemy pawn that just moved two squares forward, only on the immediately following move.',
+    },
+    {
+      keys: ['arrocco', 'castl'],
+      it: 'L’**arrocco** mette al sicuro il Re e sviluppa una Torre in una sola mossa. È legale solo se Re e Torre non si sono mai mossi, le case tra loro sono libere, e il Re non è sotto scacco né attraversa case attaccate.',
+      en: '**Castling** tucks the King to safety and activates a Rook in one move. Neither piece can have moved before, squares between them must be empty, and the King cannot castle out of, through, or into check.',
+    },
+    {
+      keys: ['stallo', 'stalemate'],
+      it: 'Lo **stallo** è patta immediata: si verifica quando chi deve muovere non è sotto scacco ma non ha nessuna mossa legale.',
+      en: '**Stalemate** is an immediate draw: the player to move is NOT in check, yet has zero legal moves.',
+    },
+  ];
+  for (const c of concepts) {
+    if (c.keys.some((k) => q.includes(k))) {
+      return {
+        message: isIt ? c.it : c.en,
+        focusPly: curMove.ply,
+        boardState,
+        showBestArrow: !isQuizLockedHere,
+        quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+        suggestedReplies: [pack.chips.explainThis, pack.chips.nextDecisive],
+      };
+    }
+  }
+
+  // K. Position-aware fallback directly referencing the user's question
+  const ev = formatEvalText(
+    boardState === 'before_move' ? curMove.evalBeforeWhiteCp : curMove.evalAfterWhiteCp,
+    boardState === 'before_move' ? curMove.mateBefore : curMove.mateAfter,
+    lang
+  );
+  const pv = !isQuizLockedHere && curMove.bestPvSan.length > 0 ? curMove.bestPvSan.slice(0, 4).join(' ') : '';
+  return {
+    message: isIt
+      ? `Riguardo alla tua domanda su **${moveLabel}** (${pack.clsMap[curMove.classification]}, valutazione **${ev}**): ${curMove.tacticalNote}${!isQuizLockedHere && curMove.bestMoveSan !== curMove.san ? ` Il motore preferiva **${curMove.bestMoveSan}**${pv ? ` (${pv})` : ''}.` : pv ? ` Continuazione tipica: **${pv}**.` : ''}\n\nSe vuoi un focus ancora più preciso, puoi indicarmi il **numero della mossa** (es. "mossa 12"), una **casa** (es. "e4") o chiedermi **"piano"**, **"minacce"** o **"errori"**.`
+      : `Regarding your question at **${moveLabel}** (${pack.clsMap[curMove.classification]}, eval **${ev}**): ${curMove.tacticalNote}${!isQuizLockedHere && curMove.bestMoveSan !== curMove.san ? ` The engine preferred **${curMove.bestMoveSan}**${pv ? ` (${pv})` : ''}.` : pv ? ` Key continuation: **${pv}**.` : ''}\n\nFor a laser-focused answer, you can mention a **move number** (e.g. "move 12"), a **square** (e.g. "e4"), or ask about **"plan"**, **"threats"**, or **"worst mistakes"**.`,
+    focusPly: curMove.ply,
+    boardState,
+    showBestArrow: !isQuizLockedHere,
+    quizTargetPly: isQuizLockedHere ? curMove.ply : -1,
+    suggestedReplies: [pack.chips.explainThis, pack.chips.nextDecisive, pack.chips.phaseSummary],
+  };
+}
+
 export function handleDeterministicCoachQuestion(params: {
   question: string;
   analysis: FullGameAnalysis;
@@ -1524,8 +1952,17 @@ export function handleDeterministicCoachQuestion(params: {
   quizTargetPly: number;
   playerElo: number;
   lang?: string;
+  boardState?: 'before_move' | 'after_move';
 }): CoachNarrativeResponse {
-  const { question, analysis, focusedPly, quizTargetPly, playerElo, lang } = params;
+  const {
+    question,
+    analysis,
+    focusedPly,
+    quizTargetPly,
+    playerElo,
+    lang,
+    boardState = 'after_move',
+  } = params;
   const { pack } = getPack(lang);
   const q = question.toLowerCase();
   const curMove =
@@ -1594,7 +2031,7 @@ export function handleDeterministicCoachQuestion(params: {
         ),
         focusPly: highlight.ply,
         boardState: 'after_move',
-        showBestArrow: false,
+        showBestArrow: true,
         quizTargetPly: -1,
         suggestedReplies: [pack.chips.analyzeWeaknesses, pack.chips.nextDecisive],
       };
@@ -1742,6 +2179,26 @@ export function handleDeterministicCoachQuestion(params: {
     };
   }
 
-  // 6. Default: explain currently inspected move
-  return generateMoveExplanation(curMove, playerElo, analysis, 'explain', lang);
+  // 6. Direct move explanation when explicitly requested ("Spiegami la mossa ...", "Perché era sbagliata?")
+  if (
+    q.startsWith('spiegami la mossa') ||
+    q.startsWith('explain the move') ||
+    q.includes('perché era sbagliat') ||
+    q.includes('why was it wrong') ||
+    q.includes('spiegami questa') ||
+    q.includes('explain this')
+  ) {
+    return generateMoveExplanation(curMove, playerElo, analysis, 'explain', lang);
+  }
+
+  // 7. Position-aware Q&A fallback addressing the user's actual question
+  return answerCoachQuestionLocally({
+    question,
+    analysis,
+    curMove,
+    boardState,
+    quizTargetPly,
+    playerElo,
+    lang,
+  });
 }
