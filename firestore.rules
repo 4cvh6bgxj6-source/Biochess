@@ -93,11 +93,13 @@ service cloud.firestore {
           'uid', 'username', 'key', 'elo', 'wins', 'losses', 'draws',
           'online', 'activeGameId', 'createdAt', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
-          'uid', 'username', 'key', 'elo', 'wins', 'losses', 'draws',
-          'online', 'activeGameId', 'createdAt', 'updatedAt', 'lang', 'country',
-          'boardTheme', 'pieceSet'
-        ]) &&
+        data.keys().size() == (
+          11 +
+          (('lang' in data) ? 1 : 0) +
+          (('country' in data) ? 1 : 0) +
+          (('boardTheme' in data) ? 1 : 0) +
+          (('pieceSet' in data) ? 1 : 0)
+        ) &&
         isValidId(data.uid) &&
         isValidUsername(data.username) &&
         isValidUsernameKey(data.key) &&
@@ -119,7 +121,7 @@ service cloud.firestore {
 
     function isValidUsernameClaim(data) {
       return data.keys().hasAll(['uid', 'username', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'username', 'createdAt']) &&
+        data.keys().size() == 3 &&
         isValidId(data.uid) &&
         isValidUsername(data.username) &&
         data.createdAt is timestamp;
@@ -131,11 +133,11 @@ service cloud.firestore {
           'timeControl', 'colorPref', 'status', 'gameId', 'expiresAtMs',
           'createdAt', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
-          'id', 'fromUid', 'fromUsername', 'fromElo', 'toUid', 'toUsername',
-          'timeControl', 'colorPref', 'status', 'gameId', 'expiresAtMs',
-          'createdAt', 'updatedAt', 'fromCountry', 'toCountry'
-        ]) &&
+        data.keys().size() == (
+          13 +
+          (('fromCountry' in data) ? 1 : 0) +
+          (('toCountry' in data) ? 1 : 0)
+        ) &&
         isValidEntityId(data.id) &&
         isValidId(data.fromUid) &&
         data.fromUsername is string && data.fromUsername.size() >= 2 && data.fromUsername.size() <= 20 &&
@@ -174,17 +176,11 @@ service cloud.firestore {
           'whiteEloApplied', 'blackEloApplied',
           'isBotGame', 'botId', 'lastMoveAt', 'createdAt', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
-          'id', 'whiteUid', 'whiteUsername', 'whiteElo', 'whiteIsBot',
-          'blackUid', 'blackUsername', 'blackElo', 'blackIsBot',
-          'participantUids', 'fen', 'pgn', 'turn', 'movesCount',
-          'status', 'winner', 'endReason', 'timeControl',
-          'whiteTimeMs', 'blackTimeMs', 'drawOfferBy',
-          'rematchRequestedBy', 'rematchGameId',
-          'whiteEloApplied', 'blackEloApplied',
-          'isBotGame', 'botId', 'whiteCountry', 'blackCountry',
-          'lastMoveAt', 'createdAt', 'updatedAt'
-        ]) &&
+        data.keys().size() == (
+          30 +
+          (('whiteCountry' in data) ? 1 : 0) +
+          (('blackCountry' in data) ? 1 : 0)
+        ) &&
         isValidEntityId(data.id) &&
         isValidId(data.whiteUid) &&
         data.whiteUsername is string && data.whiteUsername.size() >= 2 && data.whiteUsername.size() <= 32 &&
@@ -213,7 +209,7 @@ service cloud.firestore {
         data.whiteEloApplied is bool &&
         data.blackEloApplied is bool &&
         data.isBotGame is bool &&
-        (data.botId == '' || isValidBotId(data.botId)) &&
+        (data.isBotGame ? isValidBotId(data.botId) : data.botId == '') &&
         (!('whiteCountry' in data) || isValidCountryCode(data.whiteCountry)) &&
         (!('blackCountry' in data) || isValidCountryCode(data.blackCountry)) &&
         data.lastMoveAt is timestamp &&
@@ -221,15 +217,41 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isExistingGameCore(ext) {
+      return ext.keys().hasAll([
+          'id', 'whiteUid', 'whiteUsername', 'whiteElo', 'whiteIsBot',
+          'blackUid', 'blackUsername', 'blackElo', 'blackIsBot',
+          'participantUids', 'fen', 'pgn', 'turn', 'movesCount',
+          'status', 'winner', 'endReason', 'timeControl',
+          'whiteTimeMs', 'blackTimeMs', 'drawOfferBy',
+          'rematchRequestedBy', 'rematchGameId',
+          'whiteEloApplied', 'blackEloApplied',
+          'isBotGame', 'botId', 'lastMoveAt', 'createdAt', 'updatedAt'
+        ]) &&
+        ext.keys().size() == (
+          30 +
+          (('whiteCountry' in ext) ? 1 : 0) +
+          (('blackCountry' in ext) ? 1 : 0)
+        ) &&
+        ext.isBotGame is bool &&
+        ext.participantUids is list &&
+        (
+          ext.isBotGame
+            ? (ext.participantUids.size() == 1 && !('bot' in ext.participantUids) && isValidBotId(ext.botId))
+            : (ext.participantUids.size() == 2 && ext.botId == '')
+        ) &&
+        ext.movesCount is int && ext.movesCount >= 0 &&
+        ext.whiteEloApplied is bool &&
+        ext.blackEloApplied is bool &&
+        ext.lastMoveAt is timestamp;
+    }
+
     function isValidMove(data) {
       return data.keys().hasAll([
           'ply', 'san', 'from', 'to', 'fen', 'color', 'captured',
           'promotion', 'quality', 'cpLoss', 'authorUid', 'createdAt'
         ]) &&
-        data.keys().hasOnly([
-          'ply', 'san', 'from', 'to', 'fen', 'color', 'captured',
-          'promotion', 'quality', 'cpLoss', 'authorUid', 'createdAt'
-        ]) &&
+        data.keys().size() == 12 &&
         data.ply is int && data.ply >= 1 && data.ply <= 2000 &&
         data.san is string && data.san.size() >= 1 && data.san.size() <= 16 &&
         data.from is string && data.from.size() == 2 &&
@@ -246,7 +268,7 @@ service cloud.firestore {
 
     function isValidMessage(data) {
       return data.keys().hasAll(['id', 'sender', 'authorUid', 'text', 'kind', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'sender', 'authorUid', 'text', 'kind', 'createdAt']) &&
+        data.keys().size() == 6 &&
         isValidId(data.id) && data.id.size() >= 2 &&
         data.sender is string && data.sender.size() >= 1 && data.sender.size() <= 32 &&
         isValidId(data.authorUid) &&
@@ -260,10 +282,7 @@ service cloud.firestore {
           'id', 'white', 'black', 'winner', 'status', 'endReason',
           'movesCount', 'timeControl', 'isBotGame', 'authorUid', 'createdAt'
         ]) &&
-        data.keys().hasOnly([
-          'id', 'white', 'black', 'winner', 'status', 'endReason',
-          'movesCount', 'timeControl', 'isBotGame', 'authorUid', 'createdAt'
-        ]) &&
+        data.keys().size() == 11 &&
         isValidEntityId(data.id) &&
         data.white is string && data.white.size() >= 2 && data.white.size() <= 32 &&
         data.black is string && data.black.size() >= 2 && data.black.size() <= 32 &&
@@ -277,6 +296,25 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isExistingUserCore(ext, uid) {
+      return ext.keys().hasAll([
+          'uid', 'username', 'key', 'elo', 'wins', 'losses', 'draws',
+          'online', 'activeGameId', 'createdAt', 'updatedAt'
+        ]) &&
+        ext.keys().size() == (
+          11 +
+          (('lang' in ext) ? 1 : 0) +
+          (('country' in ext) ? 1 : 0) +
+          (('boardTheme' in ext) ? 1 : 0) +
+          (('pieceSet' in ext) ? 1 : 0)
+        ) &&
+        ext.uid == uid &&
+        ext.elo is int && ext.elo >= 0 && ext.elo <= 10000 &&
+        ext.wins is int && ext.wins >= 0 && ext.wins <= 1000000 &&
+        ext.losses is int && ext.losses >= 0 && ext.losses <= 1000000 &&
+        ext.draws is int && ext.draws >= 0 && ext.draws <= 1000000;
+    }
+
     function isValidEloSettlement(inc, ext) {
       return inc.elo is int &&
         inc.wins is int &&
@@ -285,41 +323,41 @@ service cloud.firestore {
         (
           // Win: +50 ELO (standard) or +20 ELO (timeout), +1 win (capped at 10000, min base 100)
           (
-            inc.wins == safeInt(ext.wins) + 1 &&
-            inc.losses == safeInt(ext.losses) &&
-            inc.draws == safeInt(ext.draws) &&
+            inc.wins == ext.wins + 1 &&
+            inc.losses == ext.losses &&
+            inc.draws == ext.draws &&
             (
-              (safeInt(ext.elo) >= 100 && (
-                inc.elo == safeInt(ext.elo) + 50 ||
-                inc.elo == safeInt(ext.elo) + 20 ||
-                (safeInt(ext.elo) > 9950 && inc.elo == 10000)
+              (ext.elo >= 100 && (
+                inc.elo == ext.elo + 50 ||
+                inc.elo == ext.elo + 20 ||
+                (ext.elo > 9950 && inc.elo == 10000)
               )) ||
-              (safeInt(ext.elo) < 100 && (inc.elo == 150 || inc.elo == 120))
+              (ext.elo < 100 && (inc.elo == 150 || inc.elo == 120))
             )
           ) ||
           // Loss: -76 ELO (standard) or -5 ELO (timeout) (floor 100), +1 loss
           (
-            inc.losses == safeInt(ext.losses) + 1 &&
-            inc.wins == safeInt(ext.wins) &&
-            inc.draws == safeInt(ext.draws) &&
+            inc.losses == ext.losses + 1 &&
+            inc.wins == ext.wins &&
+            inc.draws == ext.draws &&
             (
-              (safeInt(ext.elo) >= 100 && (
-                inc.elo == safeInt(ext.elo) - 76 ||
-                (safeInt(ext.elo) < 176 && inc.elo == 100) ||
-                inc.elo == safeInt(ext.elo) - 5 ||
-                (safeInt(ext.elo) < 105 && inc.elo == 100)
+              (ext.elo >= 100 && (
+                inc.elo == ext.elo - 76 ||
+                (ext.elo < 176 && inc.elo == 100) ||
+                inc.elo == ext.elo - 5 ||
+                (ext.elo < 105 && inc.elo == 100)
               )) ||
-              (safeInt(ext.elo) < 100 && inc.elo == 100)
+              (ext.elo < 100 && inc.elo == 100)
             )
           ) ||
           // Draw: +0 ELO (floor 100), +1 draw
           (
-            inc.draws == safeInt(ext.draws) + 1 &&
-            inc.wins == safeInt(ext.wins) &&
-            inc.losses == safeInt(ext.losses) &&
+            inc.draws == ext.draws + 1 &&
+            inc.wins == ext.wins &&
+            inc.losses == ext.losses &&
             (
-              (safeInt(ext.elo) >= 100 && inc.elo == safeInt(ext.elo)) ||
-              (safeInt(ext.elo) < 100 && inc.elo == 100)
+              (ext.elo >= 100 && inc.elo == ext.elo) ||
+              (ext.elo < 100 && inc.elo == 100)
             )
           )
         );
@@ -333,13 +371,7 @@ service cloud.firestore {
           'mistakeCount', 'blunderCount', 'missedWinCount', 'movesCount',
           'source', 'pgn', 'createdAtMs'
         ]) &&
-        data.keys().hasOnly([
-          'id', 'whiteUsername', 'blackUsername', 'playerColor', 'result',
-          'accuracyPct', 'openingName', 'openingAcc', 'middlegameAcc', 'endgameAcc',
-          'brilliantCount', 'greatCount', 'goodCount', 'inaccuracyCount',
-          'mistakeCount', 'blunderCount', 'missedWinCount', 'movesCount',
-          'source', 'pgn', 'createdAtMs'
-        ]) &&
+        data.keys().size() == 21 &&
         isValidEntityId(data.id) &&
         data.whiteUsername is string && data.whiteUsername.size() >= 1 && data.whiteUsername.size() <= 32 &&
         data.blackUsername is string && data.blackUsername.size() >= 1 && data.blackUsername.size() <= 32 &&
@@ -395,40 +427,51 @@ service cloud.firestore {
       allow update: if isVerified() &&
         isValidId(uid) &&
         uid == request.auth.uid &&
-        isValidUserProfile(incoming()) &&
-        incoming().uid == uid &&
         incoming().updatedAt == request.time &&
         (
           (
-            isValidUserProfile(existing()) &&
-            incoming().uid == existing().uid &&
-            incoming().username == existing().username &&
-            incoming().key == existing().key &&
-            incoming().createdAt == existing().createdAt &&
+            isExistingUserCore(existing(), uid) &&
             (
               // Action: Update online presence or active game pointer
-              incoming().diff(existing()).affectedKeys().hasOnly(['online', 'activeGameId', 'updatedAt']) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['online', 'activeGameId', 'updatedAt']) &&
+                incoming().online is bool &&
+                incoming().activeGameId is string && incoming().activeGameId.size() <= 128 &&
+                (incoming().activeGameId == '' || isValidEntityId(incoming().activeGameId))
+              ) ||
               // Action: Update language and country flag
-              incoming().diff(existing()).affectedKeys().hasOnly(['lang', 'country', 'updatedAt']) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['lang', 'country', 'updatedAt']) &&
+                (!('lang' in incoming()) || (incoming().lang is string && incoming().lang.size() >= 2 && incoming().lang.size() <= 16)) &&
+                (!('country' in incoming()) || isValidCountryCode(incoming().country))
+              ) ||
               // Action: Update synced board theme and/or piece set preferences across devices
-              incoming().diff(existing()).affectedKeys().hasOnly(['boardTheme', 'pieceSet', 'updatedAt']) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['boardTheme', 'pieceSet', 'updatedAt']) &&
+                (!('boardTheme' in incoming()) || isValidBoardTheme(incoming().boardTheme)) &&
+                (!('pieceSet' in incoming()) || isValidPieceSet(incoming().pieceSet))
+              ) ||
               // Action: Migrate legacy account (< 100 ELO) up to minimum 100 ELO floor
               (
-                safeInt(existing().elo) < 100 &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'updatedAt']) &&
+                existing().elo < 100 &&
                 incoming().elo is int &&
-                incoming().elo == 100 &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'updatedAt'])
+                incoming().elo == 100
               ) ||
               // Action: Settle completed match ELO (+50/+20 win / -76/-5 loss / 0 draw, min 100)
               (
                 incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'wins', 'losses', 'draws', 'activeGameId', 'updatedAt']) &&
+                incoming().activeGameId is string && incoming().activeGameId.size() <= 128 &&
+                (incoming().activeGameId == '' || isValidEntityId(incoming().activeGameId)) &&
                 isValidEloSettlement(incoming(), existing())
               )
             )
           ) ||
           // Action: Sanitize legacy non-conforming owner profile into strict UserProfile schema without inflating stats
           (
-            !isValidUserProfile(existing()) &&
+            !isExistingUserCore(existing(), uid) &&
+            isValidUserProfile(incoming()) &&
+            incoming().uid == uid &&
             (!('uid' in existing()) || existing().uid == uid) &&
             (!('username' in existing()) || !isValidUsername(existing().username) || incoming().username == existing().username) &&
             incoming().key == incoming().username.lower() &&
@@ -541,16 +584,6 @@ service cloud.firestore {
         isValidEntityId(challengeId) &&
         isValidChallenge(incoming()) &&
         existing().status == 'pending' &&
-        incoming().id == existing().id &&
-        incoming().fromUid == existing().fromUid &&
-        incoming().fromUsername == existing().fromUsername &&
-        incoming().fromElo == existing().fromElo &&
-        incoming().toUid == existing().toUid &&
-        incoming().toUsername == existing().toUsername &&
-        incoming().timeControl == existing().timeControl &&
-        incoming().colorPref == existing().colorPref &&
-        incoming().expiresAtMs == existing().expiresAtMs &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
           // Action: Challenger cancels pending challenge
@@ -573,7 +606,6 @@ service cloud.firestore {
             incoming().status == 'accepted' &&
             isValidEntityId(incoming().gameId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'gameId', 'updatedAt']) &&
-            existsAfter(/databases/$(database)/documents/games/$(incoming().gameId)) &&
             getAfter(/databases/$(database)/documents/games/$(incoming().gameId)).data.participantUids.hasAll([existing().fromUid, existing().toUid])
           )
         );
@@ -619,9 +651,7 @@ service cloud.firestore {
             !incoming().isBotGame &&
             !incoming().whiteIsBot &&
             !incoming().blackIsBot &&
-            incoming().botId == '' &&
             incoming().whiteUid != incoming().blackUid &&
-            incoming().participantUids.size() == 2 &&
             (incoming().whiteUid in incoming().participantUids) &&
             (incoming().blackUid in incoming().participantUids) &&
             exists(/databases/$(database)/documents/users/$(incoming().whiteUid)) &&
@@ -629,7 +659,6 @@ service cloud.firestore {
           ) ||
           (
             incoming().isBotGame &&
-            isValidBotId(incoming().botId) &&
             incoming().participantUids.size() == 1 &&
             (
               (incoming().whiteIsBot && incoming().whiteUid == 'bot' && !incoming().blackIsBot && incoming().blackUid == request.auth.uid) ||
@@ -640,28 +669,12 @@ service cloud.firestore {
 
       allow update: if isVerified() &&
         isValidEntityId(gameId) &&
-        isValidGame(incoming()) &&
         (existing().whiteUid == request.auth.uid || existing().blackUid == request.auth.uid) &&
         incoming().id == gameId &&
-        (!('id' in existing()) || incoming().id == existing().id) &&
-        incoming().whiteUid == existing().whiteUid &&
-        incoming().blackUid == existing().blackUid &&
-        (!('participantUids' in existing()) || !isValidParticipantList(existing().participantUids) || (('isBotGame' in existing()) && existing().isBotGame == false && existing().participantUids.size() < 2) || (('isBotGame' in existing()) && existing().isBotGame == true && ('bot' in existing().participantUids)) || incoming().participantUids == existing().participantUids) &&
-        (!('whiteIsBot' in existing()) || !(existing().whiteIsBot is bool) || incoming().whiteIsBot == existing().whiteIsBot) &&
-        (!('blackIsBot' in existing()) || !(existing().blackIsBot is bool) || incoming().blackIsBot == existing().blackIsBot) &&
-        (!('isBotGame' in existing()) || !(existing().isBotGame is bool) || incoming().isBotGame == existing().isBotGame) &&
-        (!('botId' in existing()) || !(existing().botId == '' || isValidBotId(existing().botId)) || (('isBotGame' in existing()) && existing().isBotGame == false && existing().botId != '') || incoming().botId == existing().botId) &&
-        (!('timeControl' in existing()) || !isValidTimeControl(existing().timeControl) || incoming().timeControl == existing().timeControl) &&
-        (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
-        (('createdAt' in existing() && existing().createdAt is timestamp) || incoming().createdAt == request.time) &&
         incoming().updatedAt == request.time &&
         (
           (
-            isValidGame(existing()) &&
-            incoming().whiteUsername == existing().whiteUsername &&
-            incoming().whiteElo == existing().whiteElo &&
-            incoming().blackUsername == existing().blackUsername &&
-            incoming().blackElo == existing().blackElo &&
+            isExistingGameCore(existing()) &&
             (
               // Active match actions (or Dummy training rewind/edit before resignation)
               (
@@ -676,19 +689,22 @@ service cloud.firestore {
                 (
                   // Action: Play Move (PvP turn-enforced + atomic status/winner validation; Dummy allows branching from an earlier ply)
                   (
-                    incoming().movesCount is int &&
-                    incoming().whiteTimeMs is int &&
-                    incoming().blackTimeMs is int &&
+                    incoming().lastMoveAt == request.time &&
+                    incoming().movesCount is int && incoming().movesCount <= 2000 &&
+                    incoming().whiteTimeMs is int && incoming().whiteTimeMs >= 0 && incoming().whiteTimeMs <= 86400000 &&
+                    incoming().blackTimeMs is int && incoming().blackTimeMs >= 0 && incoming().blackTimeMs <= 86400000 &&
                     (
-                      (existing().status == 'active' && incoming().movesCount == safeInt(existing().movesCount) + 1) ||
+                      (existing().status == 'active' && incoming().movesCount == existing().movesCount + 1) ||
                       (
                         existing().isBotGame &&
                         existing().botId == 'dummy' &&
                         incoming().movesCount >= 1 &&
-                        incoming().movesCount <= safeInt(existing().movesCount) + 1
+                        incoming().movesCount <= existing().movesCount + 1
                       )
                     ) &&
-                    incoming().lastMoveAt == request.time &&
+                    incoming().fen is string && incoming().fen.size() >= 10 && incoming().fen.size() <= 200 &&
+                    incoming().pgn is string && incoming().pgn.size() <= 8000 &&
+                    incoming().endReason is string && incoming().endReason.size() <= 200 &&
                     incoming().drawOfferBy == '' &&
                     (
                       (incoming().status == 'active' && incoming().winner == '') ||
@@ -708,8 +724,8 @@ service cloud.firestore {
                   ) ||
                   // Action: Offer Draw
                   (
-                    existing().status == 'active' &&
                     incoming().status == 'active' &&
+                    existing().status == 'active' &&
                     existing().drawOfferBy == '' &&
                     (
                       (request.auth.uid == existing().whiteUid && incoming().drawOfferBy == 'w') ||
@@ -720,8 +736,8 @@ service cloud.firestore {
                   ) ||
                   // Action: Decline Draw
                   (
-                    existing().status == 'active' &&
                     incoming().status == 'active' &&
+                    existing().status == 'active' &&
                     existing().drawOfferBy != '' &&
                     incoming().drawOfferBy == '' &&
                     (
@@ -734,11 +750,12 @@ service cloud.firestore {
                   ) ||
                   // Action: Accept Draw
                   (
+                    incoming().status == 'draw' &&
                     existing().status == 'active' &&
                     existing().drawOfferBy != '' &&
-                    incoming().status == 'draw' &&
                     incoming().winner == 'draw' &&
                     incoming().drawOfferBy == '' &&
+                    incoming().endReason is string && incoming().endReason.size() <= 200 &&
                     (
                       existing().isBotGame ||
                       (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
@@ -751,12 +768,14 @@ service cloud.firestore {
                   ) ||
                   // Action: Resign (loser sets opponent as winner)
                   (
-                    existing().status == 'active' &&
                     incoming().status == 'resigned' &&
+                    existing().status == 'active' &&
                     (
                       (request.auth.uid == existing().whiteUid && incoming().winner == 'b') ||
                       (request.auth.uid == existing().blackUid && incoming().winner == 'w')
                     ) &&
+                    incoming().drawOfferBy == '' &&
+                    incoming().endReason is string && incoming().endReason.size() <= 200 &&
                     incoming().lastMoveAt == existing().lastMoveAt &&
                     incoming().diff(existing()).affectedKeys().hasOnly([
                       'status', 'winner', 'endReason', 'drawOfferBy', 'updatedAt'
@@ -764,16 +783,18 @@ service cloud.firestore {
                   ) ||
                   // Action: Claim Timeout
                   (
+                    incoming().status == 'timeout' &&
                     existing().status == 'active' &&
                     existing().timeControl != 'unlimited' &&
                     existing().movesCount >= 1 &&
-                    incoming().status == 'timeout' &&
-                    incoming().whiteTimeMs is int &&
-                    incoming().blackTimeMs is int &&
+                    incoming().whiteTimeMs is int && incoming().whiteTimeMs >= 0 && incoming().whiteTimeMs <= 86400000 &&
+                    incoming().blackTimeMs is int && incoming().blackTimeMs >= 0 && incoming().blackTimeMs <= 86400000 &&
                     (
                       (existing().turn == 'w' && incoming().winner == 'b' && incoming().whiteTimeMs == 0) ||
                       (existing().turn == 'b' && incoming().winner == 'w' && incoming().blackTimeMs == 0)
                     ) &&
+                    incoming().drawOfferBy == '' &&
+                    incoming().endReason is string && incoming().endReason.size() <= 200 &&
                     incoming().lastMoveAt == existing().lastMoveAt &&
                     incoming().diff(existing()).affectedKeys().hasOnly([
                       'status', 'winner', 'endReason', 'whiteTimeMs', 'blackTimeMs',
@@ -815,8 +836,8 @@ service cloud.firestore {
                     existing().rematchGameId == '' &&
                     (existing().rematchRequestedBy != '' || existing().isBotGame == true) &&
                     isValidEntityId(incoming().rematchGameId) &&
+                    incoming().rematchRequestedBy in ['', 'w', 'b'] &&
                     incoming().diff(existing()).affectedKeys().hasOnly(['rematchRequestedBy', 'rematchGameId', 'updatedAt']) &&
-                    existsAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)) &&
                     getAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)).data.participantUids.hasAll(existing().participantUids)
                   )
                 )
@@ -825,8 +846,13 @@ service cloud.firestore {
           ) ||
           // Action: Sanitize legacy non-conforming game document during a valid participant action
           (
-            !isValidGame(existing()) &&
+            !isExistingGameCore(existing()) &&
+            isValidGame(incoming()) &&
+            incoming().whiteUid == existing().whiteUid &&
+            incoming().blackUid == existing().blackUid &&
             (request.auth.uid in incoming().participantUids) &&
+            (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+            (('createdAt' in existing() && existing().createdAt is timestamp) || incoming().createdAt == request.time) &&
             incoming().whiteElo is int &&
             incoming().blackElo is int &&
             incoming().movesCount is int &&
@@ -842,12 +868,12 @@ service cloud.firestore {
             ) &&
             (
               (
-                (!('status' in existing()) || existing().status == 'active') &&
+                existing().get('status', 'active') == 'active' &&
                 (
                   // Legacy Play Move
                   (
-                    incoming().movesCount == (('movesCount' in existing() && existing().movesCount is number && existing().movesCount >= 0) ? safeInt(existing().movesCount) : 0) + 1 &&
                     incoming().lastMoveAt == request.time &&
+                    incoming().movesCount == (('movesCount' in existing() && existing().movesCount is number && existing().movesCount >= 0) ? safeInt(existing().movesCount) : 0) + 1 &&
                     incoming().drawOfferBy == '' &&
                     (
                       (incoming().status == 'active' && incoming().winner == '') ||
@@ -855,7 +881,7 @@ service cloud.firestore {
                       (incoming().status in ['stalemate', 'draw'] && incoming().winner == 'draw')
                     ) &&
                     (
-                      (('isBotGame' in existing()) && existing().isBotGame == true) ||
+                      existing().get('isBotGame', false) == true ||
                       (
                         ('turn' in existing() && existing().turn in ['w', 'b'])
                           ? (
@@ -882,7 +908,7 @@ service cloud.firestore {
                     incoming().drawOfferBy == '' &&
                     ('drawOfferBy' in existing() && existing().drawOfferBy in ['w', 'b']) &&
                     (
-                      (('isBotGame' in existing()) && existing().isBotGame == true) ||
+                      existing().get('isBotGame', false) == true ||
                       (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
                       (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
                     )
@@ -902,7 +928,7 @@ service cloud.firestore {
                   (
                     incoming().status == 'active' &&
                     incoming().movesCount == (('movesCount' in existing() && existing().movesCount is number && existing().movesCount >= 0) ? safeInt(existing().movesCount) : 0) &&
-                    (!('drawOfferBy' in existing()) || existing().drawOfferBy == '') &&
+                    existing().get('drawOfferBy', '') == '' &&
                     (
                       (request.auth.uid == existing().whiteUid && incoming().drawOfferBy == 'w') ||
                       (request.auth.uid == existing().blackUid && incoming().drawOfferBy == 'b')
@@ -916,7 +942,7 @@ service cloud.firestore {
                     ('drawOfferBy' in existing() && existing().drawOfferBy in ['w', 'b']) &&
                     incoming().drawOfferBy == '' &&
                     (
-                      (('isBotGame' in existing()) && existing().isBotGame == true) ||
+                      existing().get('isBotGame', false) == true ||
                       (existing().drawOfferBy == 'w' && request.auth.uid == existing().blackUid) ||
                       (existing().drawOfferBy == 'b' && request.auth.uid == existing().whiteUid)
                     ) &&
@@ -931,11 +957,11 @@ service cloud.firestore {
                 (!('winner' in existing()) || !(existing().winner in ['', 'w', 'b', 'draw']) || incoming().winner == existing().winner) &&
                 (!('lastMoveAt' in existing()) || !(existing().lastMoveAt is timestamp) || incoming().lastMoveAt == existing().lastMoveAt) &&
                 (
-                  (request.auth.uid == existing().whiteUid && (!('whiteEloApplied' in existing()) || existing().whiteEloApplied == false) && incoming().whiteEloApplied == true) ||
-                  (request.auth.uid == existing().blackUid && (!('blackEloApplied' in existing()) || existing().blackEloApplied == false) && incoming().blackEloApplied == true) ||
+                  (request.auth.uid == existing().whiteUid && !existing().get('whiteEloApplied', false) && incoming().whiteEloApplied == true) ||
+                  (request.auth.uid == existing().blackUid && !existing().get('blackEloApplied', false) && incoming().blackEloApplied == true) ||
                   (
-                    (!('rematchGameId' in existing()) || existing().rematchGameId == '') &&
-                    (!('rematchRequestedBy' in existing()) || existing().rematchRequestedBy == '') &&
+                    existing().get('rematchGameId', '') == '' &&
+                    existing().get('rematchRequestedBy', '') == '' &&
                     incoming().rematchGameId == '' &&
                     (
                       (request.auth.uid == existing().whiteUid && incoming().rematchRequestedBy == 'w') ||
@@ -943,9 +969,8 @@ service cloud.firestore {
                     )
                   ) ||
                   (
-                    (!('rematchGameId' in existing()) || existing().rematchGameId == '') &&
+                    existing().get('rematchGameId', '') == '' &&
                     isValidEntityId(incoming().rematchGameId) &&
-                    existsAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)) &&
                     getAfter(/databases/$(database)/documents/games/$(incoming().rematchGameId)).data.participantUids.hasAll(incoming().participantUids)
                   )
                 )
@@ -975,17 +1000,14 @@ service cloud.firestore {
           incoming().authorUid == request.auth.uid &&
           moveId == string(incoming().ply) &&
           incoming().createdAt == request.time &&
-          exists(/databases/$(database)/documents/games/$(gameId)) &&
           (
-            !('status' in get(/databases/$(database)/documents/games/$(gameId)).data) ||
-            get(/databases/$(database)/documents/games/$(gameId)).data.status == 'active' ||
+            get(/databases/$(database)/documents/games/$(gameId)).data.get('status', 'active') == 'active' ||
             (
               get(/databases/$(database)/documents/games/$(gameId)).data.isBotGame == true &&
               get(/databases/$(database)/documents/games/$(gameId)).data.botId == 'dummy' &&
               get(/databases/$(database)/documents/games/$(gameId)).data.status in ['checkmate', 'stalemate', 'draw']
             )
           ) &&
-          existsAfter(/databases/$(database)/documents/games/$(gameId)) &&
           (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantUids) &&
           getAfter(/databases/$(database)/documents/games/$(gameId)).data.movesCount == incoming().ply;
 
@@ -996,8 +1018,6 @@ service cloud.firestore {
           incoming().authorUid == request.auth.uid &&
           moveId == string(incoming().ply) &&
           incoming().createdAt == request.time &&
-          exists(/databases/$(database)/documents/games/$(gameId)) &&
-          existsAfter(/databases/$(database)/documents/games/$(gameId)) &&
           (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantUids) &&
           getAfter(/databases/$(database)/documents/games/$(gameId)).data.movesCount == incoming().ply &&
           (
@@ -1007,13 +1027,8 @@ service cloud.firestore {
               get(/databases/$(database)/documents/games/$(gameId)).data.status in ['active', 'checkmate', 'stalemate', 'draw']
             ) ||
             (
-              (!('status' in get(/databases/$(database)/documents/games/$(gameId)).data) || get(/databases/$(database)/documents/games/$(gameId)).data.status == 'active') &&
-              existing().ply > (
-                ('movesCount' in get(/databases/$(database)/documents/games/$(gameId)).data &&
-                  get(/databases/$(database)/documents/games/$(gameId)).data.movesCount is number)
-                  ? safeInt(get(/databases/$(database)/documents/games/$(gameId)).data.movesCount)
-                  : 0
-              )
+              get(/databases/$(database)/documents/games/$(gameId)).data.get('status', 'active') == 'active' &&
+              existing().ply > safeInt(get(/databases/$(database)/documents/games/$(gameId)).data.get('movesCount', 0))
             )
           );
 
@@ -1046,7 +1061,6 @@ service cloud.firestore {
           incoming().id == messageId &&
           incoming().authorUid == request.auth.uid &&
           incoming().createdAt == request.time &&
-          existsAfter(/databases/$(database)/documents/games/$(gameId)) &&
           (request.auth.uid in getAfter(/databases/$(database)/documents/games/$(gameId)).data.participantUids);
 
         allow update, delete: if false;
@@ -1066,7 +1080,6 @@ service cloud.firestore {
         incoming().id == matchId &&
         incoming().authorUid == request.auth.uid &&
         incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/games/$(matchId)) &&
         (request.auth.uid in get(/databases/$(database)/documents/games/$(matchId)).data.participantUids) &&
         getAfter(/databases/$(database)/documents/games/$(matchId)).data.status != 'active';
 

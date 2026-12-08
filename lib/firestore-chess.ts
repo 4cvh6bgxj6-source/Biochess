@@ -3414,6 +3414,10 @@ function isValidIntInRange(val: unknown, min: number, max: number): boolean {
   return typeof val === 'number' && Number.isInteger(val) && val >= min && val <= max;
 }
 
+function isValidFiniteNumberInRange(val: unknown, min: number, max: number): boolean {
+  return typeof val === 'number' && Number.isFinite(val) && val >= min && val <= max;
+}
+
 const ALLOWED_USER_DOC_KEYS = new Set([
   'uid',
   'username',
@@ -3590,7 +3594,7 @@ function isValidGameDocShape(raw: Record<string, unknown>, docId: string): boole
   if (!isValidIdStr(raw.whiteUid) || !isValidIdStr(raw.blackUid)) return false;
   if (typeof raw.whiteUsername !== 'string' || raw.whiteUsername.length < 2 || raw.whiteUsername.length > 32) return false;
   if (typeof raw.blackUsername !== 'string' || raw.blackUsername.length < 2 || raw.blackUsername.length > 32) return false;
-  if (!isValidIntInRange(raw.whiteElo, 0, 10000) || !isValidIntInRange(raw.blackElo, 0, 10000)) return false;
+  if (!isValidFiniteNumberInRange(raw.whiteElo, 0, 10000) || !isValidFiniteNumberInRange(raw.blackElo, 0, 10000)) return false;
   if (typeof raw.whiteIsBot !== 'boolean' || typeof raw.blackIsBot !== 'boolean') return false;
   if (
     !Array.isArray(raw.participantUids) ||
@@ -3606,12 +3610,12 @@ function isValidGameDocShape(raw: Record<string, unknown>, docId: string): boole
   if (typeof raw.fen !== 'string' || raw.fen.length < 10 || raw.fen.length > 200) return false;
   if (typeof raw.pgn !== 'string' || raw.pgn.length > 8000) return false;
   if (raw.turn !== 'w' && raw.turn !== 'b') return false;
-  if (!isValidIntInRange(raw.movesCount, 0, 2000)) return false;
+  if (!isValidFiniteNumberInRange(raw.movesCount, 0, 2000)) return false;
   if (!['active', 'checkmate', 'stalemate', 'draw', 'resigned', 'timeout'].includes(String(raw.status))) return false;
   if (!['', 'w', 'b', 'draw'].includes(String(raw.winner))) return false;
   if (typeof raw.endReason !== 'string' || raw.endReason.length > 200) return false;
   if (!['bullet_1_0', 'blitz_3_2', 'blitz_5_0', 'rapid_10_0', 'unlimited'].includes(String(raw.timeControl))) return false;
-  if (!isValidIntInRange(raw.whiteTimeMs, 0, 86400000) || !isValidIntInRange(raw.blackTimeMs, 0, 86400000)) return false;
+  if (!isValidFiniteNumberInRange(raw.whiteTimeMs, 0, 86400000) || !isValidFiniteNumberInRange(raw.blackTimeMs, 0, 86400000)) return false;
   if (!['', 'w', 'b'].includes(String(raw.drawOfferBy))) return false;
   if (!['', 'w', 'b'].includes(String(raw.rematchRequestedBy))) return false;
   if (typeof raw.rematchGameId !== 'string' || raw.rematchGameId.length > 128 || (raw.rematchGameId !== '' && !isValidEntityIdStr(raw.rematchGameId))) return false;
