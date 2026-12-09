@@ -77,6 +77,7 @@ interface ChessBoardProps {
   onArrowsChange?: (arrows: BoardArrow[]) => void;
   onHighlightsChange?: (highlights: BoardHighlight[]) => void;
   onMove: (from: string, to: string, promotion?: 'q' | 'r' | 'b' | 'n') => void;
+  onSquareSelect?: (square: string) => void;
   boardThemeId?: BoardThemeId;
   pieceSetId?: PieceSetId;
   lang?: string;
@@ -561,6 +562,7 @@ export function ChessBoard({
   onArrowsChange,
   onHighlightsChange,
   onMove,
+  onSquareSelect,
   boardThemeId: boardThemeOverride,
   pieceSetId: pieceSetOverride,
   confirmedCheckmate = null,
@@ -890,6 +892,10 @@ export function ChessBoard({
     if (arrowMode) return;
 
     if (!canInteract && !premoveModeActive) {
+      if (onSquareSelect) {
+        onSquareSelect(square);
+        return;
+      }
       clearAnnotations();
       setSelectedSquare(null);
       return;

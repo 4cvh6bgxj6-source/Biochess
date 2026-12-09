@@ -55,6 +55,7 @@ export interface UiDictionary {
   navPlay: string;
   navBots: string;
   navCoach: string;
+  navAcademy: string;
   navStats: string;
   navStyle: string;
   navLeaderboard: string;
@@ -346,6 +347,7 @@ const IT: UiDictionary = {
   navPlay: 'Gioca',
   navBots: 'Bot & Coach',
   navCoach: 'Coach',
+  navAcademy: 'Academy',
   navStats: 'Statistiche',
   navStyle: 'Stile',
   navLeaderboard: 'Classifica',
@@ -652,6 +654,7 @@ const EN: UiDictionary = {
   navPlay: 'Play',
   navBots: 'Bots & Coach',
   navCoach: 'Coach',
+  navAcademy: 'Academy',
   navStats: 'Stats',
   navStyle: 'Style',
   navLeaderboard: 'Leaderboard',

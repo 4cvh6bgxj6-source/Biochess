@@ -322,7 +322,7 @@ export function detectGenuineSacrifice(
 ): boolean {
   try {
     const chess = new Chess(fenBefore);
-    if (chess.moveNumber() < 3) return false;
+    if (chess.moveNumber() < 4) return false;
 
     const perspective = chess.turn();
     const oppColor: PieceColor = perspective === 'w' ? 'b' : 'w';
@@ -367,7 +367,7 @@ export function detectGenuineSacrifice(
       }
     }
 
-    // 2) Counter-attack / discovered sacrifice leaving another friendly piece profitably capturable
+    // 2) Counter-attack / discovered sacrifice leaving another friendly piece newly or actively en prise
     for (const [sq, legalFroms] of legalCapsByTarget.entries()) {
       if (sq === to) continue;
       const { r, c } = algebraicToRC(sq);
@@ -379,8 +379,8 @@ export function detectGenuineSacrifice(
       if (capturedVal - seeAfter > -160) continue;
 
       const seeBefore = computeSeeGainOnSquare(boardBefore, r, c, oppColor);
-      // Either this move newly exposed the piece, or deliberately left a Rook/Queen en prise for tactical compensation
-      if (seeAfter > seeBefore + 140 || (seeAfter >= 450 && !played.captured)) {
+      // Either this move newly exposed the piece, or deliberately counter-attacked with check while leaving a Rook/Queen en prise
+      if (seeAfter > seeBefore + 140 || (seeAfter >= 450 && !played.captured && chess.inCheck())) {
         return true;
       }
     }
@@ -558,7 +558,8 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
 
   const isGenuineSac =
     !isTerminalDraw &&
-    plyIndex >= 4 &&
+    plyIndex >= 6 &&
+    (typeof legalMovesCount !== 'number' || legalMovesCount >= 3) &&
     cpLoss <= 380 &&
     detectGenuineSacrifice(fenBefore, from, to, promotion);
 
@@ -578,22 +579,22 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     const deepAfter = searchPositionWithPv(
       fenAfter,
       {
-        maxDepth: 4,
-        budgetMs: 400,
+        maxDepth: 5,
+        budgetMs: 480,
         quiescencePlies: 5,
         deterministic: true,
-        maxNodes: 140000,
+        maxNodes: 200000,
       },
       1
     );
     const deepSecond = searchPositionWithPv(
       fenBefore,
       {
-        maxDepth: 4,
-        budgetMs: 400,
+        maxDepth: 5,
+        budgetMs: 480,
         quiescencePlies: 5,
         deterministic: true,
-        maxNodes: 140000,
+        maxNodes: 200000,
         excludeMove: { from, to, promo: targetPromo },
       },
       1
@@ -603,23 +604,62 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
       const vPlayed = deepAfter.scoreCpWhite * moverSign;
       const vSecond = deepSecond.scoreCpWhite * moverSign;
       const vMateForMover = deepAfter.mateIn ? deepAfter.mateIn * moverSign : undefined;
-      const vCpLoss = playedWasBest ? 0 : Math.max(0, Math.round(vSecond - vPlayed));
-      const wpSecondDeep = expectedWinPct(vSecond);
+      const vSecondMate = deepSecond.mateIn ? deepSecond.mateIn * moverSign : undefined;
+      const vCpLoss = Math.max(0, Math.round(vSecond - vPlayed));
+      const vGap = vPlayed - vSecond;
+      const wpSecondDeep =
+        vSecondMate !== undefined ? (vSecondMate > 0 ? 100 : 0) : expectedWinPct(vSecond);
       const wpPlayedDeep =
-        vMateForMover !== undefined && vMateForMover > 0 ? 100 : expectedWinPct(vPlayed);
+        vMateForMover !== undefined
+          ? vMateForMover > 0
+            ? 100
+            : 0
+          : expectedWinPct(vPlayed);
       const wpDeepLoss = Math.max(0, wpSecondDeep - wpPlayedDeep);
 
-      if (vPlayed <= -20000 || (!playedWasBest && vCpLoss >= 200 && wpDeepLoss >= 20)) {
+      const deepAlreadyLost =
+        (vSecondMate !== undefined && vSecondMate < 0) ||
+        (vSecond <= -500 && wpSecondDeep <= 12);
+      const deepStillCrushing =
+        (vMateForMover !== undefined && vMateForMover > 0) || vPlayed >= 350;
+
+      if (
+        !deepAlreadyLost &&
+        !deepStillCrushing &&
+        ((vMateForMover !== undefined &&
+          vMateForMover < 0 &&
+          (vSecondMate === undefined || vSecondMate >= 0) &&
+          wpDeepLoss >= 14) ||
+          (vSecondMate !== undefined &&
+            vSecondMate > 0 &&
+            (vMateForMover === undefined || vMateForMover <= 0) &&
+            vPlayed < 150) ||
+          (vCpLoss >= 220 && wpDeepLoss >= 20) ||
+          (vCpLoss >= 320 && wpDeepLoss >= 17 && vPlayed < 220))
+      ) {
         return makeResult('blunder', Math.max(cpLoss, vCpLoss));
       }
-      if (
-        (vMateForMover !== undefined && vMateForMover > 0) ||
-        (vPlayed >= -25 &&
-          vSecond < 750 &&
-          (vPlayed - vSecond >= 15 || (vPlayed >= 50 && vSecond - vPlayed <= 20)))
-      ) {
+
+      const isMatingSacrifice =
+        vMateForMover !== undefined &&
+        vMateForMover > 0 &&
+        vSecond < 550 &&
+        (vSecondMate === undefined || vSecondMate <= 0);
+      const isDecisiveOrStrongSacrifice =
+        (vMateForMover === undefined || vMateForMover > 0) &&
+        vPlayed >= 40 &&
+        vSecond < 420 &&
+        vGap >= 30;
+      const isSavingSacrifice =
+        (vMateForMover === undefined || vMateForMover > 0) &&
+        vSecond <= -180 &&
+        vPlayed >= -20 &&
+        vGap >= 160;
+
+      if (isMatingSacrifice || isDecisiveOrStrongSacrifice || isSavingSacrifice) {
         return makeResult('brilliant', 0);
       }
+
       if (!playedWasBest && ((vCpLoss >= 110 && wpDeepLoss >= 10) || vCpLoss >= 180)) {
         return makeResult('mistake', Math.max(cpLoss, vCpLoss));
       }
@@ -629,23 +669,122 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     }
   }
 
-  const losingAlreadyToForcedMate =
-    mateBeforeForMover !== undefined && mateBeforeForMover < 0 && playedWasBest;
+  // Blunder (??): confirm severe errors, missed/allowed mates, and major material losses at matched deeper depth
+  const alreadyCompletelyLostShallow =
+    (mateBeforeForMover !== undefined && mateBeforeForMover < 0) ||
+    (evalBeforeMoverCp <= -500 && wpBefore <= 12);
+
+  const shallowAllowsMate =
+    mateAfterForMover !== undefined &&
+    mateAfterForMover < 0 &&
+    (mateBeforeForMover === undefined || mateBeforeForMover >= 0);
+
+  const shallowBlewMate =
+    mateBeforeForMover !== undefined &&
+    mateBeforeForMover > 0 &&
+    (mateAfterForMover === undefined || mateAfterForMover <= 0) &&
+    evalAfterMoverCp < 250;
+
+  const shallowSevereDrop =
+    (cpLoss >= 190 && wpLoss >= 17) ||
+    (cpLoss >= 300 && wpLoss >= 12) ||
+    ((afterEval?.reachedDepth ?? 3) < 3 && cpLoss >= 110);
 
   if (
-    !losingAlreadyToForcedMate &&
     !playedWasBest &&
-    ((mateAfterForMover !== undefined &&
-      mateAfterForMover < 0 &&
-      (mateBeforeForMover === undefined || mateBeforeForMover >= 0)) ||
-      (mateBeforeForMover !== undefined &&
-        mateBeforeForMover > 0 &&
-        (mateAfterForMover === undefined || mateAfterForMover <= 0) &&
-        evalAfterMoverCp < 200) ||
-      (cpLoss >= 200 && wpLoss >= 20) ||
-      (cpLoss >= 350 && wpLoss >= 12))
+    !alreadyCompletelyLostShallow &&
+    (shallowAllowsMate || shallowBlewMate || shallowSevereDrop)
   ) {
-    return makeResult('blunder');
+    const deepBefore =
+      (beforeEval?.reachedDepth ?? 0) >= 5
+        ? beforeEval
+        : searchPositionWithPv(
+            fenBefore,
+            {
+              maxDepth: 5,
+              budgetMs: 380,
+              quiescencePlies: 5,
+              deterministic: true,
+              maxNodes: 180000,
+            },
+            1
+          );
+    const deepAfter = isTerminalDraw
+      ? afterEval
+      : searchPositionWithPv(
+          fenAfter,
+          {
+            maxDepth: 4,
+            budgetMs: 320,
+            quiescencePlies: 5,
+            deterministic: true,
+            maxNodes: 150000,
+          },
+          1
+        );
+
+    const refBefore = deepBefore ?? beforeEval;
+    const refAfter = deepAfter ?? afterEval;
+
+    if (refBefore && refAfter) {
+      const dBestMatchesPlayed =
+        refBefore.bestFrom === from &&
+        refBefore.bestTo === to &&
+        (!refBefore.bestPromo || refBefore.bestPromo === targetPromo);
+
+      const dBeforeCp = refBefore.scoreCpWhite * moverSign;
+      const dAfterCp = isTerminalDraw ? 0 : refAfter.scoreCpWhite * moverSign;
+      const dMateBefore = refBefore.mateIn ? refBefore.mateIn * moverSign : undefined;
+      const dMateAfter = isTerminalDraw
+        ? undefined
+        : refAfter.mateIn
+          ? refAfter.mateIn * moverSign
+          : undefined;
+
+      const cWpBefore =
+        dMateBefore !== undefined
+          ? dMateBefore > 0
+            ? 100
+            : 0
+          : expectedWinPct(dBeforeCp);
+      const cWpAfter = isTerminalDraw
+        ? 50
+        : dMateAfter !== undefined
+          ? dMateAfter > 0
+            ? 100
+            : 0
+          : expectedWinPct(dAfterCp);
+
+      const cCpLoss = dBestMatchesPlayed ? 0 : Math.max(0, Math.round(dBeforeCp - dAfterCp));
+      const cWpLoss = dBestMatchesPlayed ? 0 : Math.max(0, cWpBefore - cWpAfter);
+
+      const deepAlreadyLost =
+        (dMateBefore !== undefined && dMateBefore < 0) ||
+        (dBeforeCp <= -500 && cWpBefore <= 12);
+
+      const deepStillWinning =
+        (dMateAfter !== undefined && dMateAfter > 0) ||
+        (dAfterCp >= 350 &&
+          !(dMateBefore !== undefined && dMateBefore > 0 && dAfterCp < 150));
+
+      if (
+        !dBestMatchesPlayed &&
+        !deepAlreadyLost &&
+        !deepStillWinning &&
+        ((dMateAfter !== undefined &&
+          dMateAfter < 0 &&
+          (dMateBefore === undefined || dMateBefore >= 0) &&
+          cWpLoss >= 14) ||
+          (dMateBefore !== undefined &&
+            dMateBefore > 0 &&
+            (dMateAfter === undefined || dMateAfter <= 0) &&
+            dAfterCp < 150) ||
+          (cCpLoss >= 220 && cWpLoss >= 20) ||
+          (cCpLoss >= 320 && cWpLoss >= 17 && dAfterCp < 220))
+      ) {
+        return makeResult('blunder', Math.max(cpLoss, cCpLoss));
+      }
+    }
   }
 
   if (

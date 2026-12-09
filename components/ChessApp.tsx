@@ -13,6 +13,7 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  BookOpen,
   Bot,
   GraduationCap,
   Loader2,
@@ -108,6 +109,7 @@ import { LanguagePicker } from './LanguagePicker';
 import { BoardThemeProvider } from './BoardThemeContext';
 import { BoardStylePicker } from './BoardStylePicker';
 import { ChessTitleBadge } from './ChessTitleBadge';
+import { AcademyView } from './AcademyView';
 
 interface QueuedMoveEntry {
   id: string;
@@ -164,7 +166,7 @@ export function ChessApp() {
     messages: ChatMessage[];
   }>({ gameId: '', messages: [] });
 
-  const [viewMode, setViewMode] = useState<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles'>('lobby');
+  const [viewMode, setViewMode] = useState<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy'>('lobby');
   const [workspaceMode, setWorkspaceMode] = useState<'match' | 'puzzle'>('match');
   const [activePuzzleId, setActivePuzzleId] = useState<string | null>(null);
   const [localSolvedPuzzleIds, setLocalSolvedPuzzleIds] = useState<string[]>([]);
@@ -196,7 +198,7 @@ export function ChessApp() {
   const latestGameRef = useRef<GameState | null>(null);
   const liveTimesRef = useRef<{ w: number; b: number }>({ w: 0, b: 0 });
   const activeGameIdRef = useRef<string | null>(null);
-  const viewModeRef = useRef<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles'>('lobby');
+  const viewModeRef = useRef<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy'>('lobby');
   const workspaceModeRef = useRef<'match' | 'puzzle'>('match');
   const profileActiveGameIdRef = useRef<string>('');
   const hasRestoredInitialGameRef = useRef(false);
@@ -2571,7 +2573,7 @@ export function ChessApp() {
 
           {/* Zone 2: Clean Chess.com-style single-line navigation links */}
           {effectiveProfile && (
-            <nav className="hidden md:flex items-center gap-4 lg:gap-5 text-sm font-bold text-[#BABABA]">
+            <nav className="hidden md:flex items-center gap-3 lg:gap-4 text-xs lg:text-sm font-bold text-[#BABABA]">
               <button
                 type="button"
                 onClick={() => navigateToLobbyTab('challenge')}
@@ -2603,6 +2605,16 @@ export function ChessApp() {
               >
                 <Puzzle className="w-4 h-4 text-[#81B64C]" />
                 <span>{dict.navPuzzle}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('academy')}
+                className={`inline-flex items-center gap-1.5 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+                  viewMode === 'academy' ? 'text-white' : ''
+                }`}
+              >
+                <BookOpen className="w-4 h-4 text-[#81B64C]" />
+                <span>{dict.navAcademy}</span>
               </button>
               <button
                 type="button"
@@ -3111,6 +3123,21 @@ export function ChessApp() {
               onRequestOpenStats={() => setViewMode('stats')}
             />
           </motion.div>
+        ) : viewMode === 'academy' ? (
+          <motion.div
+            key="academy"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14 }}
+          >
+            <AcademyView
+              uid={authUser?.uid}
+              lang={activeLang}
+              muted={muted}
+              onToggleMute={handleToggleMute}
+              onBackToLobby={() => navigateToLobbyTab()}
+            />
+          </motion.div>
         ) : viewMode === 'puzzles' ? (
           <motion.div
             key="puzzles"
@@ -3256,11 +3283,11 @@ export function ChessApp() {
         )}
       </main>
 
-      {/* Mobile Thumb-Zone Bottom Dock (Style, Language, Install, Logout & Primary Nav) */}
+      {/* Mobile Thumb-Zone Bottom Dock (Style, Language, Auth & Primary Nav) */}
       {effectiveProfile && (
         <div className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#262421] border-t border-[#3C3A36] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] shadow-[0_-8px_24px_rgba(0,0,0,0.45)]">
-          <div className="px-2.5 py-1.5 bg-[#21201D] border-b border-[#33302C] flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="px-3 py-1.5 bg-[#21201D] border-b border-[#33302C] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 shrink-0">
               <BoardStylePicker
                 label={dict.navStyle}
                 lang={activeLang}
@@ -3274,14 +3301,13 @@ export function ChessApp() {
                 variant="compact"
                 mobilePlacement="bottom"
               />
-              <PWAInstallButton dict={dict} variant="mobile-dock" />
             </div>
 
             {isOfflineGuest ? (
               <button
                 type="button"
                 onClick={() => void handleGoogleSignIn()}
-                className="px-2.5 py-1 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                className="px-3 py-1 rounded bg-[#81B64C] hover:bg-[#95C85E] border-b-2 border-[#5D8A32] text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
               >
                 <LogIn className="w-3.5 h-3.5 shrink-0" />
                 <span>{dict.signInWithGoogle}</span>
@@ -3292,7 +3318,7 @@ export function ChessApp() {
                 onClick={() => void handleLogout()}
                 title={effectiveProfile.username}
                 aria-label={`${effectiveProfile.username} - ${dict.logoutAria}`}
-                className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#E5E4E2] text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="min-w-0 max-w-[58%] px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#E5E4E2] text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
                 {countryCodeToFlag(effectiveProfile.country) && (
                   <span className="text-xs leading-none shrink-0" aria-hidden="true">
@@ -3300,17 +3326,17 @@ export function ChessApp() {
                   </span>
                 )}
                 <ChessTitleBadge elo={effectiveProfile.elo} size="xs" />
-                <span className="max-w-[78px] truncate">{effectiveProfile.username}</span>
+                <span className="truncate">{effectiveProfile.username}</span>
                 <LogOut className="w-3.5 h-3.5 text-[#F16562] shrink-0" />
               </button>
             )}
           </div>
 
-          <nav className="grid grid-cols-6 items-center px-1 py-1 text-[10px] font-bold text-[#BABABA]">
+          <nav className="grid grid-cols-7 items-center px-1 py-1 text-[9.5px] font-bold text-[#BABABA]">
             <button
               type="button"
               onClick={() => navigateToLobbyTab('challenge')}
-              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
                 viewMode === 'lobby' && lobbyTab === 'challenge'
                   ? 'text-white bg-[#302E2B]'
                   : 'hover:text-white'
@@ -3322,7 +3348,7 @@ export function ChessApp() {
             <button
               type="button"
               onClick={() => navigateToLobbyTab('bots')}
-              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
                 viewMode === 'lobby' && lobbyTab === 'bots'
                   ? 'text-white bg-[#302E2B]'
                   : 'hover:text-white'
@@ -3334,7 +3360,7 @@ export function ChessApp() {
             <button
               type="button"
               onClick={() => setViewMode('puzzles')}
-              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
                 viewMode === 'puzzles' || (viewMode === 'game' && workspaceMode === 'puzzle')
                   ? 'text-white bg-[#302E2B]'
                   : 'hover:text-white'
@@ -3345,13 +3371,23 @@ export function ChessApp() {
             </button>
             <button
               type="button"
+              onClick={() => setViewMode('academy')}
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
+                viewMode === 'academy' ? 'text-white bg-[#302E2B]' : 'hover:text-white'
+              }`}
+            >
+              <BookOpen className="w-4 h-4 text-[#81B64C] shrink-0" />
+              <span className="truncate max-w-full">{dict.navAcademy}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setCoachTargetGame(null);
                 setCoachTargetPgn(null);
                 setCoachSessionKey((k) => k + 1);
                 setViewMode('coach');
               }}
-              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
                 viewMode === 'coach' ? 'text-[#81B64C] bg-[#302E2B]' : 'hover:text-white'
               }`}
             >
@@ -3361,7 +3397,7 @@ export function ChessApp() {
             <button
               type="button"
               onClick={() => setViewMode('stats')}
-              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
                 viewMode === 'stats' ? 'text-[#81B64C] bg-[#302E2B]' : 'hover:text-white'
               }`}
             >
@@ -3371,7 +3407,7 @@ export function ChessApp() {
             <button
               type="button"
               onClick={() => navigateToLobbyTab('leaderboard')}
-              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-1 transition-colors ${
+              className={`min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded px-0.5 transition-colors ${
                 viewMode === 'lobby' && lobbyTab === 'leaderboard'
                   ? 'text-white bg-[#302E2B]'
                   : 'hover:text-white'

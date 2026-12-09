@@ -1680,6 +1680,35 @@ export function evaluateStudentMoveOnPosition(
     ? 0
     : Math.max(0, Math.round(bestMoverCp - studentMoverCp));
 
+  const studentWp = (cp: number) => {
+    const clamped = Math.max(-2000, Math.min(2000, cp));
+    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+  };
+  const wpBest = bestMoverCp >= 20000 ? 100 : bestMoverCp <= -20000 ? 0 : studentWp(bestMoverCp);
+  const studentMateForMover = afterRes?.mateIn ? afterRes.mateIn * moverSign : undefined;
+  const wpStudent = isMate
+    ? 100
+    : isDraw
+      ? 50
+      : studentMateForMover !== undefined
+        ? studentMateForMover > 0
+          ? 100
+          : 0
+        : studentWp(studentMoverCp);
+  const wpLoss = isMate || moveRes.san === engineBestSan ? 0 : Math.max(0, wpBest - wpStudent);
+
+  const alreadyLostPos = bestMoverCp <= -20000 || (bestMoverCp <= -500 && wpBest <= 12);
+  const stillWinningPos =
+    (studentMateForMover !== undefined && studentMateForMover > 0) ||
+    (studentMoverCp >= 350 && !(bestMoverCp >= 20000 && studentMoverCp < 150));
+
+  const allowsMate =
+    studentMateForMover !== undefined && studentMateForMover < 0 && bestMoverCp > -20000;
+  const blewMateToNonWin =
+    bestMoverCp >= 20000 &&
+    (studentMateForMover === undefined || studentMateForMover <= 0) &&
+    studentMoverCp < 150;
+
   const refutationLineSan = afterRes ? pvUciToSan(afterFen, afterRes.pv) : [];
 
   let verdict: StudentAttemptEvaluation['verdict'] = 'inaccurate';
@@ -1687,7 +1716,14 @@ export function evaluateStudentMoveOnPosition(
     verdict = 'exact_best';
   } else if (cpLoss <= 40) {
     verdict = 'strong_alternative';
-  } else if (cpLoss >= 200 || (afterRes?.mateIn && afterRes.mateIn * moverSign < 0)) {
+  } else if (
+    !alreadyLostPos &&
+    !stillWinningPos &&
+    ((allowsMate && wpLoss >= 14) ||
+      blewMateToNonWin ||
+      (cpLoss >= 220 && wpLoss >= 20) ||
+      (cpLoss >= 320 && wpLoss >= 17 && studentMoverCp < 220))
+  ) {
     verdict = 'blunder';
   }
 
