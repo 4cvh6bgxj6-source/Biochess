@@ -14,6 +14,9 @@ export const metadata: Metadata = {
   description:
     'Gioca a scacchi online su BioChess con tutte le lingue e bandiere del mondo: sfida amici in tempo reale, allenati con i Coach e il Dummy e guarda la revisione a fine partita.',
   manifest: '/manifest.webmanifest',
+  verification: {
+    google: '7kqZ5JNJTyw6BwFMHS8D272rYd_HG6ETHzbUWDm-4Ic',
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black',
