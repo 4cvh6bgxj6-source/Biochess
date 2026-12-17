@@ -6,7 +6,7 @@ import type { PieceSymbol, Square } from 'chess.js';
 import { motion } from 'motion/react';
 import { getBoardTheme, type BoardThemeId, type PieceSetId } from '@/lib/board-themes';
 import { findCheckmatedKingSquare } from '@/lib/chess-bot';
-import type { GameMove, MoveQuality, PieceColor } from '@/lib/types';
+import type { GameMove, MoveQuality, PieceColor, VisualMoveQuality } from '@/lib/types';
 import { normalizeUiLang, type SupportedUiLang } from '@/lib/i18n';
 import { soundFX } from '@/lib/sound';
 import { useBoardStyle } from './BoardThemeContext';
@@ -69,7 +69,7 @@ interface ChessBoardProps {
   playerColor: PieceColor | null;
   premoves?: PremoveItem[];
   onPremovesChange?: (premoves: PremoveItem[]) => void;
-  lastMove?: { from: string; to: string; quality?: MoveQuality } | null;
+  lastMove?: { from: string; to: string; quality?: VisualMoveQuality } | null;
   confirmedCheckmate?: { gameId: string; loserColor: PieceColor } | null;
   arrowMode?: boolean;
   arrows?: BoardArrow[];
@@ -1210,7 +1210,7 @@ export function ChessBoard({
                   backgroundImage: squareTexture,
                   backgroundSize: boardTheme.id === 'sand' ? '12px 12px' : undefined,
                 }}
-                className={`relative flex items-center justify-center w-full h-full p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#81B64C] ${
+                className={`relative flex items-center justify-center w-full h-full p-0 transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#81B64C] ${
                   isDragHoverTarget ? 'ring-2 sm:ring-3 ring-inset ring-white/75' : ''
                 }`}
               >
@@ -1255,7 +1255,7 @@ export function ChessBoard({
 
                 {isLastMoveDest && lastMove?.quality && (
                   <span className="absolute top-0.5 right-0.5 z-30 pointer-events-none">
-                    <MoveQualityBadge quality={lastMove.quality} size="board" />
+                    <MoveQualityBadge quality={lastMove.quality} size="board" lang={lang} />
                   </span>
                 )}
 

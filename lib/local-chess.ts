@@ -214,6 +214,49 @@ export function createLocalBotGame(params: {
   };
 }
 
+export interface LocalMoveEvalContext {
+  fenBefore: string;
+  fenAfter: string;
+  from: string;
+  to: string;
+  promotion?: 'q' | 'r' | 'b' | 'n';
+  lastMove?: { to: string; captured?: string };
+  plyIndex: number;
+}
+
+export function patchLocalMoveEvaluation(
+  game: GameState,
+  ctx: LocalMoveEvalContext,
+  evalResult: { quality: GameMove['quality']; cpLoss: number }
+): GameState | null {
+  const existing = game.moves[ctx.plyIndex];
+  if (
+    !existing ||
+    existing.from !== ctx.from ||
+    existing.to !== ctx.to ||
+    existing.fen !== ctx.fenAfter
+  ) {
+    return null;
+  }
+  const safeQuality = evalResult.quality || 'good';
+  const safeCpLoss = Number.isFinite(evalResult.cpLoss)
+    ? Math.max(0, Math.round(evalResult.cpLoss))
+    : 0;
+  if (existing.quality === safeQuality && existing.cpLoss === safeCpLoss) {
+    return null;
+  }
+  const nextMoves = game.moves.slice();
+  nextMoves[ctx.plyIndex] = {
+    ...existing,
+    quality: safeQuality,
+    cpLoss: safeCpLoss,
+  };
+  return {
+    ...game,
+    moves: nextMoves,
+  };
+}
+
 export function applyLocalPlayerMove(params: {
   game: GameState;
   from: string;
@@ -222,6 +265,7 @@ export function applyLocalPlayerMove(params: {
   branchFromPly?: number;
   liveWhiteMs: number;
   liveBlackMs: number;
+  deferEvaluation?: boolean;
   lang?: string;
 }):
   | {
@@ -232,9 +276,20 @@ export function applyLocalPlayerMove(params: {
       inCheck: boolean;
       quality: GameMove['quality'];
       nextStatus: GameStatus;
+      evalContext: LocalMoveEvalContext;
     }
   | { ok: false; error: string } {
-  const { game, from, to, promotion, branchFromPly, liveWhiteMs, liveBlackMs, lang } = params;
+  const {
+    game,
+    from,
+    to,
+    promotion,
+    branchFromPly,
+    liveWhiteMs,
+    liveBlackMs,
+    deferEvaluation = false,
+    lang,
+  } = params;
   const copy = getOfflineUiCopy(lang);
   const isDummy = Boolean(game.isBotGame && game.botId === 'dummy');
 
@@ -315,33 +370,52 @@ export function applyLocalPlayerMove(params: {
     }
   }
 
-  let evalResult: { quality: GameMove['quality']; cpLoss: number } = {
-    quality: 'good',
-    cpLoss: 0,
+  const prevMove = baseMoves.length > 0 ? baseMoves[baseMoves.length - 1] : undefined;
+  const lastMove = prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined;
+  const movePromo = moveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined;
+
+  let evalResult: { quality: GameMove['quality']; cpLoss?: number } = {
+    quality: undefined,
+    cpLoss: undefined,
   };
-  try {
-    evalResult = evaluatePlayedMove(
-      baseFen,
-      from,
-      to,
-      moveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-      undefined,
-      baseMovesCount
-    );
-  } catch {
-    evalResult = { quality: 'good', cpLoss: 0 };
+  if (!deferEvaluation) {
+    try {
+      evalResult = evaluatePlayedMove(
+        baseFen,
+        from,
+        to,
+        movePromo,
+        lastMove,
+        baseMovesCount
+      );
+    } catch {
+      evalResult = { quality: 'good', cpLoss: 0 };
+    }
   }
+
+  const nextFen = chess.fen();
+  const evalContext: LocalMoveEvalContext = {
+    fenBefore: baseFen,
+    fenAfter: nextFen,
+    from: moveRes.from,
+    to: moveRes.to,
+    promotion: movePromo,
+    lastMove,
+    plyIndex: baseMovesCount,
+  };
 
   const newMove: GameMove = {
     san: moveRes.san,
     from: moveRes.from,
     to: moveRes.to,
-    fen: chess.fen(),
+    fen: nextFen,
     color: movingColor,
     captured: moveRes.captured,
     promotion: moveRes.promotion,
-    quality: evalResult.quality || 'good',
-    cpLoss: Number.isFinite(evalResult.cpLoss) ? Math.max(0, Math.round(evalResult.cpLoss)) : 0,
+    ...(evalResult.quality ? { quality: evalResult.quality } : {}),
+    ...(typeof evalResult.cpLoss === 'number' && Number.isFinite(evalResult.cpLoss)
+      ? { cpLoss: Math.max(0, Math.round(evalResult.cpLoss)) }
+      : {}),
     timestamp: Date.now(),
   };
 
@@ -387,6 +461,7 @@ export function applyLocalPlayerMove(params: {
     inCheck: chess.inCheck(),
     quality: newMove.quality,
     nextStatus: outcome.status,
+    evalContext,
   };
 }
 
@@ -395,11 +470,19 @@ export function applyLocalBotMove(params: {
   liveWhiteMs: number;
   liveBlackMs: number;
   humanLastMoveMeta?: { quality: GameMove['quality']; captured?: string; inCheck: boolean };
+  deferEvaluation?: boolean;
   lang?: string;
 }):
   | { moved: false }
-  | { moved: true; nextGame: GameState; captured?: string; inCheck: boolean; san: string } {
-  const { game, liveWhiteMs, liveBlackMs, humanLastMoveMeta, lang } = params;
+  | {
+      moved: true;
+      nextGame: GameState;
+      captured?: string;
+      inCheck: boolean;
+      san: string;
+      evalContext: LocalMoveEvalContext;
+    } {
+  const { game, liveWhiteMs, liveBlackMs, humanLastMoveMeta, deferEvaluation = false, lang } = params;
   if (game.status !== 'active' || !game.isBotGame || !game.botId || game.botId === 'dummy') {
     return { moved: false };
   }
@@ -420,6 +503,7 @@ export function applyLocalBotMove(params: {
     promotion: (botMove.promotion as 'q' | 'r' | 'b' | 'n' | undefined) || undefined,
     liveWhiteMs,
     liveBlackMs,
+    deferEvaluation,
     lang,
   });
   if (!res.ok) {
@@ -465,6 +549,7 @@ export function applyLocalBotMove(params: {
     captured: res.captured,
     inCheck: res.inCheck,
     san: botMove.san,
+    evalContext: res.evalContext,
   };
 }
 

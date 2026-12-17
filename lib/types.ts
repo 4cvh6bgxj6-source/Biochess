@@ -16,6 +16,14 @@ export type BotId =
 
 export type MoveQuality = 'book' | 'brilliant' | 'great' | 'good' | 'mistake' | 'blunder' | 'neutral';
 
+export type VisualMoveQuality =
+  | MoveQuality
+  | 'best'
+  | 'excellent'
+  | 'forced'
+  | 'inaccuracy'
+  | 'missed_win';
+
 export interface TimeControlConfig {
   id: TimeControlId;
   label: string;

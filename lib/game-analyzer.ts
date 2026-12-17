@@ -2,14 +2,28 @@ import { Chess } from 'chess.js';
 import type { Move, PieceSymbol } from 'chess.js';
 import type { GameState, PieceColor, SavedGameReview } from './types';
 import { searchPositionWithPv, type EnginePvResult } from './fast-chess-engine';
-import { classifyMoveUnified, UNIFIED_AFTER_EVAL_CONFIG, UNIFIED_EVAL_CONFIG } from './chess-bot';
+import {
+  classifyMoveUnified,
+  detectGenuineSacrifice,
+} from './chess-bot';
+import {
+  evaluatePositionWithStockfish,
+  resetStockfishHash,
+  STOCKFISH_PRESETS,
+  stockfishEvalToEnginePv,
+  type StockfishDepthPreset,
+  type StockfishPositionEval,
+} from './stockfish-engine';
 import { normalizeUiLang, type SupportedUiLang } from './i18n';
 
 export type CoachMoveClass =
   | 'book'
   | 'brilliant'
   | 'great'
+  | 'best'
+  | 'excellent'
   | 'good'
+  | 'forced'
   | 'inaccuracy'
   | 'mistake'
   | 'blunder'
@@ -52,7 +66,10 @@ export interface PlayerSideSummary {
   book: number;
   brilliant: number;
   great: number;
+  best: number;
+  excellent: number;
   good: number;
+  forced: number;
   inaccuracy: number;
   mistake: number;
   blunder: number;
@@ -78,6 +95,8 @@ export interface FullGameAnalysis {
   whiteStats: PlayerSideSummary;
   blackStats: PlayerSideSummary;
   analyzedAtMs: number;
+  engineSource?: 'stockfish' | 'fallback';
+  analysisDepth?: number;
 }
 
 export interface StudentAttemptEvaluation {
@@ -605,16 +624,27 @@ export function detectOpeningFromSans(sans: string[], lang?: string): { eco: str
   };
 }
 
-function pvUciToSan(fen: string, pv: Array<{ from: string; to: string; promo?: string }>): string[] {
+function pvUciToSan(
+  fen: string,
+  pv: Array<string | { from: string; to: string; promo?: string }>
+): string[] {
   try {
     const chess = new Chess(fen);
     const sans: string[] = [];
     for (const step of pv) {
       try {
+        const parsed =
+          typeof step === 'string'
+            ? {
+                from: step.slice(0, 2),
+                to: step.slice(2, 4),
+                promo: step.length >= 5 ? step[4] : undefined,
+              }
+            : step;
         const m = chess.move({
-          from: step.from,
-          to: step.to,
-          promotion: (step.promo as 'q' | 'r' | 'b' | 'n' | undefined) || 'q',
+          from: parsed.from,
+          to: parsed.to,
+          promotion: (parsed.promo as 'q' | 'r' | 'b' | 'n' | undefined) || 'q',
         });
         if (!m) break;
         sans.push(m.san);
@@ -710,17 +740,26 @@ function buildTacticalNote(params: {
       return `Manca un matto forzato in ${mateBeforeForMover} con ${bestMoveSan}.`;
     }
     if (classification === 'brilliant') {
-      return `Sacrificio spettacolare (${san}) che mantiene la valutazione vincente.`;
+      return `Sacrificio brillante (${san}) con giustificazione tattica profonda e vantaggio concreto.`;
     }
     if (classification === 'great') {
-      return `Unica mossa precisa (${san}) che conserva il vantaggio critico.`;
+      return `Grande mossa (${san}): unica continuazione precisa che preserva il vantaggio o salva la posizione.`;
+    }
+    if (classification === 'best') {
+      return `Mossa migliore secondo Stockfish (${san}): massima precisione nella posizione.`;
+    }
+    if (classification === 'excellent') {
+      return `Mossa ottima (${san}): quasi identica alla prima scelta di Stockfish.`;
+    }
+    if (classification === 'forced') {
+      return `Mossa forzata (${san}): unica risposta legale disponibile.`;
     }
     if (classification === 'missed_win') {
-      return `Occasione vincente mancata: ${bestMoveSan} (${bestPv}) dava un vantaggio netto (~+${evalBeforeStr}).`;
+      return `Occasione mancata: ${bestMoveSan} (${bestPv}) dava un vantaggio decisivo (~+${evalBeforeStr}).`;
     }
     if (classification === 'blunder') {
       const seq = playedPv ? ` L'avversario risponde con ${playedPv}.` : '';
-      return `Errore grave (-${lossStr} pedoni): invece di ${san}, bisognava giocare ${bestMoveSan} (${bestPv}).${seq}`;
+      return `Blunder (-${lossStr} pedoni): invece di ${san}, bisognava giocare ${bestMoveSan} (${bestPv}).${seq}`;
     }
     if (classification === 'mistake') {
       return `Errore (-${lossStr} pedoni): ${bestMoveSan} (${bestPv}) era nettamente migliore (valutazione ${evalAfterStr}).`;
@@ -742,6 +781,9 @@ function buildTacticalNote(params: {
       missedMate: (n: number) => string;
       brilliant: string;
       great: string;
+      best?: string;
+      excellent?: string;
+      forced?: string;
       missedWin: string;
       blunder: (seq: string) => string;
       mistake: string;
@@ -754,8 +796,11 @@ function buildTacticalNote(params: {
       mate: 'Decisive checkmate.',
       allowsMate: (n) => `Allows a forced checkmate in ${n} moves (${playedPv}).`,
       missedMate: (n) => `Misses a forced mate in ${n} with ${bestMoveSan}.`,
-      brilliant: `Spectacular sacrifice (${san}) that keeps a winning evaluation.`,
-      great: `Only accurate move (${san}) preserving the critical advantage.`,
+      brilliant: `Brilliant sacrifice (${san}) verified by Stockfish tactical depth.`,
+      great: `Great find (${san}): only accurate move preserving the critical edge.`,
+      best: `Best move by Stockfish (${san}): top engine precision.`,
+      excellent: `Excellent move (${san}): nearly identical to Stockfish's top choice.`,
+      forced: `Forced move (${san}): the only legal continuation.`,
       missedWin: `Missed winning chance: ${bestMoveSan} (${bestPv}) gave a clear edge (~+${evalBeforeStr}).`,
       blunder: (seq) => `Blunder (-${lossStr} pawns): instead of ${san}, ${bestMoveSan} (${bestPv}) was needed.${seq}`,
       mistake: `Mistake (-${lossStr} pawns): ${bestMoveSan} (${bestPv}) was much stronger (eval ${evalAfterStr}).`,
@@ -892,6 +937,9 @@ function buildTacticalNote(params: {
   }
   if (classification === 'brilliant') return p.brilliant;
   if (classification === 'great') return p.great;
+  if (classification === 'best') return p.best || p.good;
+  if (classification === 'excellent') return p.excellent || p.good;
+  if (classification === 'forced') return p.forced || p.good;
   if (classification === 'missed_win') return p.missedWin;
   if (classification === 'blunder') {
     const seq = playedPv ? ` (${playedPv})` : '';
@@ -916,7 +964,10 @@ function summarizeSide(moves: AnalyzedMove[], color: PieceColor): PlayerSideSumm
     book: 0,
     brilliant: 0,
     great: 0,
+    best: 0,
+    excellent: 0,
     good: 0,
+    forced: 0,
     inaccuracy: 0,
     mistake: 0,
     blunder: 0,
@@ -927,7 +978,10 @@ function summarizeSide(moves: AnalyzedMove[], color: PieceColor): PlayerSideSumm
     if (m.classification === 'book') counts.book++;
     else if (m.classification === 'brilliant') counts.brilliant++;
     else if (m.classification === 'great') counts.great++;
+    else if (m.classification === 'best') counts.best++;
+    else if (m.classification === 'excellent') counts.excellent++;
     else if (m.classification === 'good') counts.good++;
+    else if (m.classification === 'forced') counts.forced++;
     else if (m.classification === 'inaccuracy') counts.inaccuracy++;
     else if (m.classification === 'mistake') counts.mistake++;
     else if (m.classification === 'blunder') counts.blunder++;
@@ -1317,26 +1371,53 @@ export function gameStateToParsedInput(
   };
 }
 
+export interface StockfishAnalysisConfig {
+  depthPreset?: StockfishDepthPreset;
+  signal?: AbortSignal;
+}
+
 export async function analyzeFullGameWithEngine(
   parsed: ParsedGameInput,
   onProgress?: (completed: number, total: number) => void,
-  lang?: string
+  lang?: string,
+  config: StockfishAnalysisConfig = {}
 ): Promise<FullGameAnalysis> {
   const total = parsed.rawMoves.length;
-  const evalCache = new Map<string, ReturnType<typeof searchPositionWithPv>>();
-  const afterEvalCache = new Map<string, ReturnType<typeof searchPositionWithPv>>();
+  const presetKey: StockfishDepthPreset = config.depthPreset || 'balanced';
+  const preset = STOCKFISH_PRESETS[presetKey];
+  const signal = config.signal;
 
-  const getEval = (fen: string) => {
-    if (evalCache.has(fen)) return evalCache.get(fen)!;
-    const res = searchPositionWithPv(fen, UNIFIED_EVAL_CONFIG, 1);
-    evalCache.set(fen, res);
-    return res;
-  };
+  await resetStockfishHash();
 
-  const getAfterEval = (fen: string) => {
-    if (afterEvalCache.has(fen)) return afterEvalCache.get(fen)!;
-    const res = searchPositionWithPv(fen, UNIFIED_AFTER_EVAL_CONFIG, 1);
-    afterEvalCache.set(fen, res);
+  const sfEvalCache = new Map<string, StockfishPositionEval | null>();
+  let stockfishCount = 0;
+  let fallbackCount = 0;
+  let maxDepthObserved = preset.depth;
+
+  const getStockfishEval = async (
+    fen: string,
+    multiPv = 2,
+    depthOverride?: number,
+    movetimeOverride?: number
+  ): Promise<StockfishPositionEval | null> => {
+    const cacheKey = `${depthOverride ?? preset.depth}:${multiPv}:${fen}`;
+    if (sfEvalCache.has(cacheKey)) {
+      return sfEvalCache.get(cacheKey)!;
+    }
+    const res = await evaluatePositionWithStockfish(fen, {
+      depth: depthOverride ?? preset.depth,
+      movetimeMs: movetimeOverride ?? preset.movetimeMs,
+      multiPv,
+      signal,
+    });
+    if (res) {
+      if (res.engineSource === 'stockfish') stockfishCount++;
+      else fallbackCount++;
+      if (res.reachedDepth > maxDepthObserved) {
+        maxDepthObserved = res.reachedDepth;
+      }
+    }
+    sfEvalCache.set(cacheKey, res);
     return res;
   };
 
@@ -1345,8 +1426,13 @@ export async function analyzeFullGameWithEngine(
   const opening = detectOpeningFromSans(sans, lang);
 
   for (let i = 0; i < total; i++) {
+    if (signal?.aborted) {
+      throw new Error('Analysis aborted');
+    }
+
     const raw = parsed.rawMoves[i];
-    const beforeEval = getEval(raw.fenBefore);
+    const sfBefore = await getStockfishEval(raw.fenBefore, 2);
+
     let legalMovesCount: number | undefined;
     try {
       const beforeChess = new Chess(raw.fenBefore);
@@ -1367,12 +1453,21 @@ export async function analyzeFullGameWithEngine(
     }
 
     const targetPromo = raw.promotion || 'q';
+    const beforeEval = stockfishEvalToEnginePv(sfBefore, 0);
+    const secondBestEval = stockfishEvalToEnginePv(sfBefore, 1);
+
     const playedWasBest = Boolean(
       beforeEval &&
         beforeEval.bestFrom === raw.from &&
         beforeEval.bestTo === raw.to &&
         (!beforeEval.bestPromo || beforeEval.bestPromo === targetPromo)
     );
+
+    // Evaluate fenAfter with Stockfish at matched depth; next ply's fenBefore === current fenAfter so cache hits!
+    const sfAfter: StockfishPositionEval | null =
+      isTerminalMate || isTerminalDraw
+        ? null
+        : await getStockfishEval(raw.fenAfter, 2);
 
     const afterEval: EnginePvResult | null = isTerminalMate
       ? {
@@ -1381,7 +1476,7 @@ export async function analyzeFullGameWithEngine(
           bestFrom: raw.from,
           bestTo: raw.to,
           pv: [],
-          reachedDepth: UNIFIED_EVAL_CONFIG.maxDepth,
+          reachedDepth: preset.depth,
         }
       : isTerminalDraw
         ? {
@@ -1389,13 +1484,44 @@ export async function analyzeFullGameWithEngine(
             bestFrom: raw.from,
             bestTo: raw.to,
             pv: [],
-            reachedDepth: UNIFIED_EVAL_CONFIG.maxDepth,
+            reachedDepth: preset.depth,
           }
-        : playedWasBest
-          ? beforeEval
-          : getAfterEval(raw.fenAfter);
+        : stockfishEvalToEnginePv(sfAfter, 0) ?? (playedWasBest ? beforeEval : null);
 
+    // For genuine material sacrifices, verify with deeper Stockfish search so Brilliant (!!) is strictly sound
+    let deepSacAfterEval: EnginePvResult | null = null;
+    let deepSacSecondEval: EnginePvResult | null = null;
     const prevRaw = i > 0 ? parsed.rawMoves[i - 1] : undefined;
+
+    if (
+      !isTerminalMate &&
+      !isTerminalDraw &&
+      i >= 6 &&
+      (typeof legalMovesCount !== 'number' || legalMovesCount >= 3) &&
+      detectGenuineSacrifice(raw.fenBefore, raw.from, raw.to, raw.promotion)
+    ) {
+      const sfDeepAfter = await evaluatePositionWithStockfish(raw.fenAfter, {
+        depth: preset.deepVerifyDepth,
+        movetimeMs: preset.deepVerifyMs,
+        multiPv: 1,
+        signal,
+      });
+      deepSacAfterEval = stockfishEvalToEnginePv(sfDeepAfter, 0);
+
+      if (!playedWasBest && beforeEval) {
+        deepSacSecondEval = beforeEval;
+      } else {
+        const sfDeepExclude = await evaluatePositionWithStockfish(raw.fenBefore, {
+          depth: preset.deepVerifyDepth,
+          movetimeMs: preset.deepVerifyMs,
+          multiPv: 1,
+          excludeMove: { from: raw.from, to: raw.to, promo: targetPromo },
+          signal,
+        });
+        deepSacSecondEval = stockfishEvalToEnginePv(sfDeepExclude, 0) ?? secondBestEval;
+      }
+    }
+
     const unified = classifyMoveUnified({
       fenBefore: raw.fenBefore,
       fenAfter: raw.fenAfter,
@@ -1410,6 +1536,9 @@ export async function analyzeFullGameWithEngine(
       lastMove: prevRaw ? { to: prevRaw.to, captured: prevRaw.captured } : undefined,
       beforeEval,
       afterEval,
+      secondBestEval,
+      deepSacAfterEval,
+      deepSacSecondEval,
       isTerminalMate,
       isTerminalDraw,
     });
@@ -1424,8 +1553,14 @@ export async function analyzeFullGameWithEngine(
     const bestTo = unified.bestTo;
     const bestPromo = unified.bestPromo;
     const bestMoveSan = moveToSan(raw.fenBefore, bestFrom, bestTo, bestPromo);
-    const bestPvSan = [bestMoveSan];
-    const playedPvSan: string[] = [];
+    const bestPvSan =
+      beforeEval && beforeEval.pv.length > 0
+        ? pvUciToSan(raw.fenBefore, beforeEval.pv.slice(0, 6))
+        : [bestMoveSan];
+    const playedPvSan =
+      !isTerminalMate && !isTerminalDraw && afterEval && afterEval.pv.length > 0
+        ? pvUciToSan(raw.fenAfter, afterEval.pv.slice(0, 6))
+        : [];
 
     const cpLoss = unified.cpLoss;
     const evalSwingCp = unified.evalSwingCp;
@@ -1466,7 +1601,7 @@ export async function analyzeFullGameWithEngine(
       bestMoveFrom: bestFrom,
       bestMoveTo: bestTo,
       bestMovePromo: bestPromo as 'q' | 'r' | 'b' | 'n' | undefined,
-      bestPvSan,
+      bestPvSan: bestPvSan.length > 0 ? bestPvSan : [bestMoveSan],
       playedPvSan,
       cpLoss,
       evalSwingCp,
@@ -1476,10 +1611,10 @@ export async function analyzeFullGameWithEngine(
       tacticalNote,
     });
 
-    if (onProgress && (i % 4 === 3 || i === total - 1)) {
+    if (onProgress) {
       onProgress(i + 1, total);
     }
-    if (i % 12 === 11) {
+    if (i % 4 === 3) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
   }
@@ -1492,18 +1627,21 @@ export async function analyzeFullGameWithEngine(
         m.classification === 'missed_win' ||
         m.classification === 'mistake' ||
         m.classification === 'brilliant' ||
+        m.classification === 'great' ||
         m.cpLoss >= 95
     )
     .map((m) => {
       const playerWeight = m.color === parsed.playerColor ? 1.35 : 0.9;
       const severity =
         m.classification === 'blunder'
-          ? 400
+          ? 420
           : m.classification === 'missed_win'
-            ? 350
+            ? 360
             : m.classification === 'brilliant'
-              ? 280
-              : 180;
+              ? 320
+              : m.classification === 'great'
+                ? 240
+                : 180;
       return {
         ply: m.ply,
         priority: (severity + Math.min(600, m.cpLoss)) * playerWeight,
@@ -1517,48 +1655,6 @@ export async function analyzeFullGameWithEngine(
   for (const m of analyzedMoves) {
     if (!decisiveSet.has(m.ply)) continue;
     m.isDecisiveMoment = true;
-
-    // Enrich ONLY the decisive moments with 4-ply Principal Variations for instant coaching accuracy
-    const deepBefore = searchPositionWithPv(
-      m.fenBefore,
-      { maxDepth: 4, budgetMs: 350, quiescencePlies: 4, deterministic: true, maxNodes: 180000 },
-      4
-    );
-    if (deepBefore && deepBefore.pv.length > 0) {
-      m.bestPvSan = pvUciToSan(m.fenBefore, deepBefore.pv);
-    }
-
-    try {
-      const afterCh = new Chess(m.fenAfter);
-      if (!afterCh.isGameOver()) {
-        const deepAfter = searchPositionWithPv(
-          m.fenAfter,
-          { maxDepth: 3, budgetMs: 250, quiescencePlies: 3, deterministic: true, maxNodes: 140000 },
-          3
-        );
-        if (deepAfter && deepAfter.pv.length > 0) {
-          m.playedPvSan = pvUciToSan(m.fenAfter, deepAfter.pv);
-        }
-      }
-    } catch {
-      // ignore invalid fenAfter
-    }
-
-    const moverSign = m.color === 'w' ? 1 : -1;
-    m.tacticalNote = buildTacticalNote({
-      color: m.color,
-      san: m.san,
-      bestMoveSan: m.bestMoveSan,
-      classification: m.classification,
-      cpLoss: m.cpLoss,
-      evalBeforeMoverCp: m.evalBeforeWhiteCp * moverSign,
-      evalAfterMoverCp: m.evalAfterWhiteCp * moverSign,
-      mateBefore: m.mateBefore,
-      mateAfter: m.mateAfter,
-      bestPvSan: m.bestPvSan,
-      playedPvSan: m.playedPvSan,
-      lang,
-    });
   }
 
   const decisiveMoments = analyzedMoves.filter((m) => m.isDecisiveMoment);
@@ -1584,7 +1680,29 @@ export async function analyzeFullGameWithEngine(
     whiteStats,
     blackStats,
     analyzedAtMs: Date.now(),
+    engineSource: stockfishCount >= fallbackCount ? 'stockfish' : 'fallback',
+    analysisDepth: maxDepthObserved,
   };
+}
+
+export async function getMoveVariationWithStockfish(
+  move: AnalyzedMove,
+  depth = 13
+): Promise<string[]> {
+  if (move.bestPvSan.length > 2) return move.bestPvSan;
+  const sf = await evaluatePositionWithStockfish(move.fenBefore, {
+    depth,
+    movetimeMs: 900,
+    multiPv: 1,
+  });
+  if (sf && sf.pv.length > 0) {
+    const line = pvUciToSan(move.fenBefore, sf.pv.slice(0, 6));
+    if (line.length > 0) {
+      move.bestPvSan = line;
+      return line;
+    }
+  }
+  return move.bestPvSan;
 }
 
 export function getMoveVariationOnDemand(move: AnalyzedMove): string[] {
@@ -1606,6 +1724,11 @@ export function getMoveVariationOnDemand(move: AnalyzedMove): string[] {
 
 export function analysisToSavedReview(analysis: FullGameAnalysis): SavedGameReview {
   const mySide = analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
+  const combinedGood =
+    (mySide?.good || 0) +
+    (mySide?.best || 0) +
+    (mySide?.excellent || 0) +
+    (mySide?.forced || 0);
   return {
     id: analysis.id || `rev_${Date.now().toString(36)}`,
     whiteUsername: (analysis.whiteUsername || 'White').slice(0, 32),
@@ -1619,7 +1742,7 @@ export function analysisToSavedReview(analysis: FullGameAnalysis): SavedGameRevi
     endgameAcc: Number.isFinite(mySide?.endgameAcc) ? mySide.endgameAcc : 0,
     brilliantCount: Number.isFinite(mySide?.brilliant) ? mySide.brilliant : 0,
     greatCount: Number.isFinite(mySide?.great) ? mySide.great : 0,
-    goodCount: Number.isFinite(mySide?.good) ? mySide.good : 0,
+    goodCount: Number.isFinite(combinedGood) ? combinedGood : 0,
     inaccuracyCount: Number.isFinite(mySide?.inaccuracy) ? mySide.inaccuracy : 0,
     mistakeCount: Number.isFinite(mySide?.mistake) ? mySide.mistake : 0,
     blunderCount: Number.isFinite(mySide?.blunder) ? mySide.blunder : 0,
@@ -1629,6 +1752,144 @@ export function analysisToSavedReview(analysis: FullGameAnalysis): SavedGameRevi
     pgn: (typeof analysis.pgn === 'string' ? analysis.pgn : '').slice(0, 8000),
     createdAtMs: Number.isFinite(analysis.analyzedAtMs) ? analysis.analyzedAtMs : Date.now(),
   };
+}
+
+function scoreStudentAttemptFromAfterEval(
+  moveRes: Move,
+  afterFen: string,
+  isMate: boolean,
+  isDraw: boolean,
+  moverColor: PieceColor,
+  engineBestSan: string,
+  engineBestEvalWhiteCp: number,
+  afterRes: {
+    scoreCpWhite: number;
+    mateIn?: number;
+    pv: Array<string | { from: string; to: string; promo?: string }>;
+  } | null
+): StudentAttemptEvaluation {
+  const moverSign = moverColor === 'w' ? 1 : -1;
+  const studentEvalWhiteCp = isMate
+    ? moverColor === 'w'
+      ? 30000
+      : -30000
+    : isDraw
+      ? 0
+      : (afterRes?.scoreCpWhite ?? 0);
+
+  const bestMoverCp = engineBestEvalWhiteCp * moverSign;
+  const studentMoverCp = studentEvalWhiteCp * moverSign;
+  const cpLoss =
+    isMate || moveRes.san === engineBestSan
+      ? 0
+      : Math.max(0, Math.round(bestMoverCp - studentMoverCp));
+
+  const studentWp = (cp: number) => {
+    const clamped = Math.max(-2000, Math.min(2000, cp));
+    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+  };
+  const wpBest = bestMoverCp >= 20000 ? 100 : bestMoverCp <= -20000 ? 0 : studentWp(bestMoverCp);
+  const studentMateForMover = afterRes?.mateIn ? afterRes.mateIn * moverSign : undefined;
+  const wpStudent = isMate
+    ? 100
+    : isDraw
+      ? 50
+      : studentMateForMover !== undefined
+        ? studentMateForMover > 0
+          ? 100
+          : 0
+        : studentWp(studentMoverCp);
+  const wpLoss = isMate || moveRes.san === engineBestSan ? 0 : Math.max(0, wpBest - wpStudent);
+
+  const alreadyLostPos = bestMoverCp <= -20000 || (bestMoverCp <= -550 && wpBest <= 10);
+  const stillWinningPos =
+    (studentMateForMover !== undefined && studentMateForMover > 0) ||
+    (studentMoverCp >= 400 && !(bestMoverCp >= 20000 && studentMoverCp < 150));
+
+  const allowsMate =
+    studentMateForMover !== undefined && studentMateForMover < 0 && bestMoverCp > -20000;
+  const blewMateToNonWin =
+    bestMoverCp >= 20000 &&
+    (studentMateForMover === undefined || studentMateForMover <= 0) &&
+    studentMoverCp < 150;
+
+  const refutationLineSan = afterRes ? pvUciToSan(afterFen, afterRes.pv.slice(0, 5)) : [];
+
+  let verdict: StudentAttemptEvaluation['verdict'] = 'inaccurate';
+  if (moveRes.san === engineBestSan || isMate) {
+    verdict = 'exact_best';
+  } else if (cpLoss <= 40) {
+    verdict = 'strong_alternative';
+  } else if (
+    !alreadyLostPos &&
+    !stillWinningPos &&
+    ((allowsMate && wpLoss >= 14) ||
+      blewMateToNonWin ||
+      (cpLoss >= 220 && wpLoss >= 20) ||
+      (cpLoss >= 320 && wpLoss >= 16 && studentMoverCp < 240))
+  ) {
+    verdict = 'blunder';
+  }
+
+  return {
+    san: moveRes.san,
+    from: moveRes.from,
+    to: moveRes.to,
+    isBest: moveRes.san === engineBestSan || isMate,
+    cpLossVsBest: cpLoss,
+    evalWhiteCp: studentEvalWhiteCp,
+    mateIn: afterRes?.mateIn,
+    refutationLineSan,
+    verdict,
+  };
+}
+
+export async function evaluateStudentMoveWithStockfish(
+  fenBefore: string,
+  from: string,
+  to: string,
+  promotion: 'q' | 'r' | 'b' | 'n' | undefined,
+  engineBestSan: string,
+  engineBestEvalWhiteCp: number,
+  depth = 12
+): Promise<StudentAttemptEvaluation | null> {
+  let chess: Chess;
+  try {
+    chess = new Chess(fenBefore);
+  } catch {
+    return null;
+  }
+  const moverColor = chess.turn();
+
+  let moveRes: Move;
+  try {
+    moveRes = chess.move({ from, to, promotion: promotion || 'q' });
+  } catch {
+    return null;
+  }
+
+  const afterFen = chess.fen();
+  const isMate = chess.isCheckmate();
+  const isDraw = chess.isDraw();
+  const afterRes =
+    isMate || isDraw
+      ? null
+      : await evaluatePositionWithStockfish(afterFen, {
+          depth,
+          movetimeMs: 850,
+          multiPv: 1,
+        });
+
+  return scoreStudentAttemptFromAfterEval(
+    moveRes,
+    afterFen,
+    isMate,
+    isDraw,
+    moverColor,
+    engineBestSan,
+    engineBestEvalWhiteCp,
+    afterRes
+  );
 }
 
 export function evaluateStudentMoveOnPosition(
@@ -1646,7 +1907,6 @@ export function evaluateStudentMoveOnPosition(
     return null;
   }
   const moverColor = chess.turn();
-  const moverSign = moverColor === 'w' ? 1 : -1;
 
   let moveRes: Move;
   try {
@@ -1666,76 +1926,14 @@ export function evaluateStudentMoveOnPosition(
         4
       );
 
-  const studentEvalWhiteCp = isMate
-    ? moverColor === 'w'
-      ? 30000
-      : -30000
-    : isDraw
-      ? 0
-      : (afterRes?.scoreCpWhite ?? 0);
-
-  const bestMoverCp = engineBestEvalWhiteCp * moverSign;
-  const studentMoverCp = studentEvalWhiteCp * moverSign;
-  const cpLoss = isMate || moveRes.san === engineBestSan
-    ? 0
-    : Math.max(0, Math.round(bestMoverCp - studentMoverCp));
-
-  const studentWp = (cp: number) => {
-    const clamped = Math.max(-2000, Math.min(2000, cp));
-    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
-  };
-  const wpBest = bestMoverCp >= 20000 ? 100 : bestMoverCp <= -20000 ? 0 : studentWp(bestMoverCp);
-  const studentMateForMover = afterRes?.mateIn ? afterRes.mateIn * moverSign : undefined;
-  const wpStudent = isMate
-    ? 100
-    : isDraw
-      ? 50
-      : studentMateForMover !== undefined
-        ? studentMateForMover > 0
-          ? 100
-          : 0
-        : studentWp(studentMoverCp);
-  const wpLoss = isMate || moveRes.san === engineBestSan ? 0 : Math.max(0, wpBest - wpStudent);
-
-  const alreadyLostPos = bestMoverCp <= -20000 || (bestMoverCp <= -500 && wpBest <= 12);
-  const stillWinningPos =
-    (studentMateForMover !== undefined && studentMateForMover > 0) ||
-    (studentMoverCp >= 350 && !(bestMoverCp >= 20000 && studentMoverCp < 150));
-
-  const allowsMate =
-    studentMateForMover !== undefined && studentMateForMover < 0 && bestMoverCp > -20000;
-  const blewMateToNonWin =
-    bestMoverCp >= 20000 &&
-    (studentMateForMover === undefined || studentMateForMover <= 0) &&
-    studentMoverCp < 150;
-
-  const refutationLineSan = afterRes ? pvUciToSan(afterFen, afterRes.pv) : [];
-
-  let verdict: StudentAttemptEvaluation['verdict'] = 'inaccurate';
-  if (moveRes.san === engineBestSan || isMate) {
-    verdict = 'exact_best';
-  } else if (cpLoss <= 40) {
-    verdict = 'strong_alternative';
-  } else if (
-    !alreadyLostPos &&
-    !stillWinningPos &&
-    ((allowsMate && wpLoss >= 14) ||
-      blewMateToNonWin ||
-      (cpLoss >= 220 && wpLoss >= 20) ||
-      (cpLoss >= 320 && wpLoss >= 17 && studentMoverCp < 220))
-  ) {
-    verdict = 'blunder';
-  }
-
-  return {
-    san: moveRes.san,
-    from: moveRes.from,
-    to: moveRes.to,
-    isBest: moveRes.san === engineBestSan || isMate,
-    cpLossVsBest: cpLoss,
-    evalWhiteCp: studentEvalWhiteCp,
-    mateIn: afterRes?.mateIn,
-    refutationLineSan,
-    verdict,
-  };
+  return scoreStudentAttemptFromAfterEval(
+    moveRes,
+    afterFen,
+    isMate,
+    isDraw,
+    moverColor,
+    engineBestSan,
+    engineBestEvalWhiteCp,
+    afterRes
+  );
 }

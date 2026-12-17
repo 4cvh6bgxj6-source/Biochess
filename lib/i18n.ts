@@ -7,6 +7,7 @@ import {
   type PuzzleDifficulty,
   type PuzzleTheme,
   type TimeControlId,
+  type VisualMoveQuality,
 } from './types';
 
 export type SupportedUiLang =
@@ -152,7 +153,10 @@ export interface UiDictionary {
   mqBook: string;
   mqBrilliant: string;
   mqGreat: string;
+  mqBest: string;
+  mqExcellent: string;
   mqGood: string;
+  mqForced: string;
   mqInaccuracy: string;
   mqMistake: string;
   mqBlunder: string;
@@ -446,12 +450,15 @@ const IT: UiDictionary = {
   lossShort: 'S',
   mqBook: 'Teoria',
   mqBrilliant: 'Brillante',
-  mqGreat: 'Ottima',
+  mqGreat: 'Grande',
+  mqBest: 'Migliore',
+  mqExcellent: 'Ottima',
   mqGood: 'Buona',
+  mqForced: 'Forzata',
   mqInaccuracy: 'Imprecisione',
   mqMistake: 'Errore',
   mqBlunder: 'Blunder',
-  mqMissedWin: 'Vittoria mancata',
+  mqMissedWin: 'Occasione mancata',
   styleHeader: 'Stile Scacchiera & Pezzi',
   piecesLabel: 'Pezzi:',
   boardLabel: 'Scacchiera:',
@@ -754,7 +761,10 @@ const EN: UiDictionary = {
   mqBook: 'Book',
   mqBrilliant: 'Brilliant',
   mqGreat: 'Great',
+  mqBest: 'Best',
+  mqExcellent: 'Excellent',
   mqGood: 'Good',
+  mqForced: 'Forced',
   mqInaccuracy: 'Inaccuracy',
   mqMistake: 'Mistake',
   mqBlunder: 'Blunder',
@@ -1060,8 +1070,11 @@ const ES: UiDictionary = {
   lossShort: 'D',
   mqBook: 'Teoría',
   mqBrilliant: 'Brillante',
-  mqGreat: 'Excelente',
+  mqGreat: 'Genial',
+  mqBest: 'Mejor',
+  mqExcellent: 'Excelente',
   mqGood: 'Buena',
+  mqForced: 'Forzada',
   mqInaccuracy: 'Imprecisión',
   mqMistake: 'Error',
   mqBlunder: 'Error grave',
@@ -1316,7 +1329,10 @@ const FR: UiDictionary = {
   mqBook: 'Théorie',
   mqBrilliant: 'Brillant',
   mqGreat: 'Très fort',
+  mqBest: 'Meilleur',
+  mqExcellent: 'Excellent',
   mqGood: 'Bon',
+  mqForced: 'Forcé',
   mqInaccuracy: 'Imprécision',
   mqMistake: 'Erreur',
   mqBlunder: 'Gaffe',
@@ -1564,7 +1580,10 @@ const DE: UiDictionary = {
   mqBook: 'Theorie',
   mqBrilliant: 'Brillant',
   mqGreat: 'Stark',
+  mqBest: 'Bester',
+  mqExcellent: 'Exzellent',
   mqGood: 'Gut',
+  mqForced: 'Erzwungen',
   mqInaccuracy: 'Ungenau',
   mqMistake: 'Fehler',
   mqBlunder: 'Patzer',
@@ -1810,7 +1829,10 @@ const PT: UiDictionary = {
   mqBook: 'Teoria',
   mqBrilliant: 'Brilhante',
   mqGreat: 'Ótimo',
+  mqBest: 'Melhor',
+  mqExcellent: 'Excelente',
   mqGood: 'Bom',
+  mqForced: 'Forçado',
   mqInaccuracy: 'Imprecisão',
   mqMistake: 'Erro',
   mqBlunder: 'Erro grave',
@@ -2051,7 +2073,10 @@ const RU: UiDictionary = {
   mqBook: 'Теория',
   mqBrilliant: 'Блестяще',
   mqGreat: 'Отлично',
+  mqBest: 'Лучший',
+  mqExcellent: 'Сильно',
   mqGood: 'Хорошо',
+  mqForced: 'Вынужд.',
   mqInaccuracy: 'Неточность',
   mqMistake: 'Ошибка',
   mqBlunder: 'Зевок',
@@ -2273,7 +2298,10 @@ const ZH: UiDictionary = {
   mqBook: '开局库',
   mqBrilliant: '妙手',
   mqGreat: '佳着',
+  mqBest: '最佳',
+  mqExcellent: '极佳',
   mqGood: '好棋',
+  mqForced: '唯一着',
   mqInaccuracy: '不精确',
   mqMistake: '失误',
   mqBlunder: '漏着',
@@ -2496,7 +2524,10 @@ const JA: UiDictionary = {
   mqBook: '定跡',
   mqBrilliant: '妙手',
   mqGreat: '好手',
+  mqBest: '最善',
+  mqExcellent: '優秀',
   mqGood: '良手',
+  mqForced: '絶対手',
   mqInaccuracy: '疑問手',
   mqMistake: '悪手',
   mqBlunder: '大悪手',
@@ -2719,7 +2750,10 @@ const KO: UiDictionary = {
   mqBook: '이론',
   mqBrilliant: '명수',
   mqGreat: '호수',
+  mqBest: '최선',
+  mqExcellent: '우수',
   mqGood: '좋은 수',
+  mqForced: '유일수',
   mqInaccuracy: '부정확',
   mqMistake: '실수',
   mqBlunder: '대실수',
@@ -2942,7 +2976,10 @@ const AR: UiDictionary = {
   mqBook: 'افتتاح',
   mqBrilliant: 'بارعة',
   mqGreat: 'ممتازة',
+  mqBest: 'الأفضل',
+  mqExcellent: 'قوية',
   mqGood: 'جيدة',
+  mqForced: 'إجبارية',
   mqInaccuracy: 'عدم دقة',
   mqMistake: 'خطأ',
   mqBlunder: 'فادح',
@@ -3477,26 +3514,35 @@ export function getLocalizedSoundProfileLabel(id: SoundProfileId, lang?: string)
 }
 
 export function getLocalizedMoveQualityText(
-  quality: MoveQuality,
+  quality: VisualMoveQuality,
   lang?: string
 ): { title: string; subtitle: string } {
   const code = normalizeUiLang(lang);
   const dict = getUiDict(lang);
 
+  const normalizedKey: MoveQuality =
+    quality === 'inaccuracy'
+      ? 'neutral'
+      : quality === 'best' || quality === 'excellent' || quality === 'forced'
+        ? 'good'
+        : quality === 'missed_win'
+          ? 'mistake'
+          : quality;
+
   const subtitlesByLang: Record<SupportedUiLang, Record<MoveQuality, string>> = {
     it: {
-      book: 'Mossa di apertura iniziale',
-      brilliant: 'Sacrificio vincente o combinazione brillante',
-      great: 'Unica mossa vincente in posizione critica',
+      book: 'Mossa teorica di apertura',
+      brilliant: 'Sacrificio vincente o combinazione profonda verificata da Stockfish',
+      great: 'Unica mossa precisa in una posizione critica',
       good: 'Mossa solida in linea con il motore',
-      neutral: 'Leggermente inferiore alla migliore',
-      mistake: 'Che mossa stai cercando di fare?',
-      blunder: 'Errore grave al 100%',
+      neutral: 'Leggermente inferiore alla mossa migliore',
+      mistake: 'Errore che cede un vantaggio importante',
+      blunder: 'Errore grave che compromette la partita',
     },
     en: {
       book: 'Opening theory move',
-      brilliant: 'Winning sacrifice or brilliant combination',
-      great: 'Only strong move in a critical position',
+      brilliant: 'Sound sacrifice or deep tactical combination verified by Stockfish',
+      great: 'Only accurate move in a critical position',
       good: 'Solid move aligned with the engine',
       neutral: 'Slightly weaker than the best move',
       mistake: 'This gives away a noticeable advantage',
@@ -3585,19 +3631,42 @@ export function getLocalizedMoveQualityText(
     },
   };
 
-  const titleMap: Record<MoveQuality, string> = {
+  const extendedSubtitlesIt: Partial<Record<VisualMoveQuality, string>> = {
+    best: 'Prima scelta di Stockfish nella posizione',
+    excellent: 'Mossa molto precisa, quasi pari alla migliore',
+    forced: 'Unica mossa legale disponibile sulla scacchiera',
+    missed_win: 'Occasione vincente mancata nella posizione',
+  };
+  const extendedSubtitlesEn: Partial<Record<VisualMoveQuality, string>> = {
+    best: "Stockfish's top choice in this position",
+    excellent: 'Very strong move, almost equal to the best choice',
+    forced: 'Only legal move available on the board',
+    missed_win: 'Missed a clear winning opportunity',
+  };
+
+  const titleMap: Record<VisualMoveQuality, string> = {
     book: dict.mqBook,
     brilliant: dict.mqBrilliant,
     great: dict.mqGreat,
+    best: dict.mqBest,
+    excellent: dict.mqExcellent,
     good: dict.mqGood,
+    forced: dict.mqForced,
     neutral: dict.mqInaccuracy,
+    inaccuracy: dict.mqInaccuracy,
     mistake: dict.mqMistake,
+    missed_win: dict.mqMissedWin,
     blunder: dict.mqBlunder,
   };
 
+  const extSub =
+    code === 'it' ? extendedSubtitlesIt[quality] : extendedSubtitlesEn[quality];
+
   return {
-    title: titleMap[quality],
-    subtitle: (subtitlesByLang[code] || subtitlesByLang.en)[quality],
+    title: titleMap[quality] || dict.mqGood,
+    subtitle:
+      extSub ||
+      (subtitlesByLang[code] || subtitlesByLang.en)[normalizedKey],
   };
 }
 

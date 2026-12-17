@@ -39,6 +39,7 @@ import {
 import {
   chooseBotMove,
   evaluatePlayedMove,
+  evaluatePlayedMoveWithStockfish,
   getBotChatReply,
   getBotGreeting,
   getBotMoveComment,
@@ -1898,14 +1899,23 @@ export async function submitMoveToFirestore(params: {
     cpLoss: 0,
   };
   try {
-    preEvalResult = evaluatePlayedMove(
-      preBaseFen,
-      from,
-      to,
-      preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-      prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
-      preBaseMovesCount
-    );
+    preEvalResult = game.isBotGame
+      ? await evaluatePlayedMoveWithStockfish(
+          preBaseFen,
+          from,
+          to,
+          preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+          prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
+          preBaseMovesCount
+        )
+      : evaluatePlayedMove(
+          preBaseFen,
+          from,
+          to,
+          preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+          prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
+          preBaseMovesCount
+        );
   } catch {
     preEvalResult = { quality: 'good', cpLoss: 0 };
   }

@@ -11,6 +11,7 @@ import {
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   Eye,
   EyeOff,
   FileUp,
@@ -31,9 +32,10 @@ import type { GameMove, GameState, MoveQuality, PieceColor, SavedGameReview } fr
 import {
   analysisToSavedReview,
   analyzeFullGameWithEngine,
-  evaluateStudentMoveOnPosition,
+  evaluateStudentMoveWithStockfish,
   gameStateToParsedInput,
   getMoveVariationOnDemand,
+  getMoveVariationWithStockfish,
   parsePgnForAnalysis,
   translateOpeningName,
   type AnalyzedMove,
@@ -43,14 +45,21 @@ import {
   type StudentAttemptEvaluation,
 } from '@/lib/game-analyzer';
 import {
+  evaluatePositionWithStockfish,
+  STOCKFISH_PRESETS,
+  type StockfishDepthPreset,
+} from '@/lib/stockfish-engine';
+import {
   generateOpeningDebrief,
   generateStudentMoveFeedback,
   handleDeterministicCoachQuestion,
   type CoachNarrativeResponse,
+  type LivePositionEvalContext,
 } from '@/lib/coach-engine';
-import { getUiDict, type UiDictionary } from '@/lib/i18n';
+import { getUiDict, normalizeUiLang, type UiDictionary } from '@/lib/i18n';
 import { soundFX } from '@/lib/sound';
 import { ChessBoard, type BoardArrow, type BoardHighlight } from './ChessBoard';
+import { getQualityMeta, MoveQualityBadge } from './MoveQualityBadge';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -77,7 +86,7 @@ interface VariationPreviewState {
   sans: string[];
   fens: string[];
   movesMeta: Array<{ from: string; to: string }>;
-  stepIndex: number; // 0 = base position, 1..N = after move stepIndex-1
+  stepIndex: number;
 }
 
 export interface CoachReviewStudioProps {
@@ -113,21 +122,41 @@ function evalToWhiteBarPct(cpWhite: number, mateIn?: number): number {
 function mapClassToBoardQuality(cls: CoachMoveClass): MoveQuality {
   if (cls === 'inaccuracy') return 'neutral';
   if (cls === 'missed_win') return 'mistake';
+  if (cls === 'best' || cls === 'excellent' || cls === 'forced') return 'good';
   return cls;
 }
 
-function renderFormattedCoachText(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return (
-        <strong key={idx} className="font-extrabold text-white">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
+function extractMoveTokenTarget(
+  rawToken: string,
+  moves: AnalyzedMove[]
+): { ply: number; mode: 'before_move' | 'after_move' } | null {
+  const clean = rawToken.trim();
+  // Match "14. Qf3" or "14... Qf6"
+  const numSanMatch = clean.match(/^(\d{1,3})\s*(\.{1,3})\s*([^\s]+)$/);
+  if (numSanMatch) {
+    const moveNum = Number(numSanMatch[1]);
+    const isBlack = numSanMatch[2] === '...';
+    const sanClean = numSanMatch[3].replace(/[+#?!]+$/g, '');
+    const found = moves.find(
+      (m) =>
+        m.moveNumber === moveNum &&
+        m.color === (isBlack ? 'b' : 'w') &&
+        m.san.replace(/[+#]/g, '') === sanClean
+    );
+    if (found) return { ply: found.ply, mode: 'after_move' };
+  }
+
+  // Match standalone SAN like "Nf3" or "Bxf7+"
+  if (
+    /^(?:O-O(?:-O)?|[KQRBN][a-h1-8]?[a-h1-8]?x?[a-h][1-8]|(?:[a-h]x)?[a-h][1-8](?:=[QRBN])?)[+#]?$/.test(
+      clean
+    )
+  ) {
+    const sanClean = clean.replace(/[+#]/g, '');
+    const found = moves.find((m) => m.san.replace(/[+#]/g, '') === sanClean);
+    if (found) return { ply: found.ply, mode: 'after_move' };
+  }
+  return null;
 }
 
 function playSoundForSan(san: string, captured?: string) {
@@ -146,6 +175,148 @@ function playSoundForSan(san: string, captured?: string) {
   }
 }
 
+function uciLineToSanList(fen: string, uciLine: string[]): string[] {
+  try {
+    const ch = new Chess(fen);
+    const out: string[] = [];
+    for (const uci of uciLine.slice(0, 6)) {
+      if (uci.length < 4) break;
+      const from = uci.slice(0, 2);
+      const to = uci.slice(2, 4);
+      const promo = uci.length >= 5 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined;
+      const m = ch.move({ from, to, promotion: promo });
+      if (!m) break;
+      out.push(m.san);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function computeLiveCoachStockfishEval(
+  fen: string,
+  question: string,
+  history: CoachChatEntry[]
+): Promise<LivePositionEvalContext | null> {
+  const qLower = question.toLowerCase();
+  const needsLiveEval =
+    qLower.includes('rispost') ||
+    qLower.includes('miglior') ||
+    qLower.includes('alternativ') ||
+    qLower.includes('altra mossa') ||
+    qLower.includes('mossa diversa') ||
+    qLower.includes('cosa succede se') ||
+    qLower.includes('e se gioc') ||
+    qLower.includes('stockfish') ||
+    qLower.includes('perché') ||
+    qLower.includes('perche') ||
+    qLower.includes('scacc') ||
+    qLower.includes('best') ||
+    qLower.includes('reply') ||
+    qLower.includes('what if') ||
+    qLower.includes('improve');
+
+  if (!needsLiveEval) return null;
+
+  try {
+    let targetFen = fen;
+    const ch = new Chess(fen);
+    const legal = ch.moves({ verbose: true });
+
+    const extractTokens = (txt: string) =>
+      txt.match(
+        /\b(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#]?)\b/g
+      ) || [];
+
+    const qTokens = extractTokens(question);
+    const recentCoachTokens = history
+      .filter((h) => h.role === 'coach')
+      .slice(-2)
+      .flatMap((h) => extractTokens(h.text));
+
+    const findLegal = (tokens: string[]) => {
+      for (const tok of tokens) {
+        const base = tok.replace(/[+#?!]+$/g, '').toLowerCase();
+        const found = legal.find((m) => m.san.replace(/[+#]+$/g, '').toLowerCase() === base);
+        if (found) return found;
+      }
+      return null;
+    };
+
+    const candidateFromQ = findLegal(qTokens);
+    const candidateFromCoach = findLegal(recentCoachTokens);
+    const candidate = candidateFromQ || candidateFromCoach;
+
+    // If discussing a legal candidate move (e.g. "Qa5+" or "e se giocassi c3?"), evaluate the position AFTER that move
+    if (
+      candidate &&
+      (candidateFromQ ||
+        qLower.includes('rispost') ||
+        qLower.includes('scacc') ||
+        qLower.includes('reply') ||
+        qLower.includes('check'))
+    ) {
+      const sim = new Chess(fen);
+      sim.move({ from: candidate.from, to: candidate.to, promotion: candidate.promotion });
+      targetFen = sim.fen();
+    }
+
+    const evalRes = await Promise.race([
+      evaluatePositionWithStockfish(targetFen, {
+        depth: 9,
+        movetimeMs: 420,
+        multiPv: 2,
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 700)),
+    ]);
+
+    if (!evalRes || !evalRes.bestFrom || !evalRes.bestTo) return null;
+    const bestPv = uciLineToSanList(targetFen, evalRes.pv);
+    const bestMoveSan =
+      bestPv[0] ||
+      uciLineToSanList(targetFen, [
+        `${evalRes.bestFrom}${evalRes.bestTo}${evalRes.bestPromo || ''}`,
+      ])[0] ||
+      '';
+    if (!bestMoveSan) return null;
+
+    const alternatives = evalRes.lines
+      .slice(0, 2)
+      .map((line) => {
+        const linePv = uciLineToSanList(targetFen, line.pv);
+        const san =
+          linePv[0] ||
+          uciLineToSanList(targetFen, [
+            `${line.bestFrom}${line.bestTo}${line.bestPromo || ''}`,
+          ])[0] ||
+          '';
+        return san
+          ? {
+              san,
+              evalWhiteCp: line.scoreCpWhite,
+              mateIn: line.mateIn,
+              pvSan: linePv,
+            }
+          : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    return {
+      fen: targetFen,
+      bestMoveSan,
+      pvSan: bestPv,
+      evalWhiteCp: evalRes.scoreCpWhite,
+      mateIn: evalRes.mateIn,
+      engineSource: evalRes.engineSource,
+      reachedDepth: evalRes.reachedDepth,
+      alternatives,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function CoachReviewStudio({
   myUsername,
   myElo,
@@ -159,62 +330,28 @@ export function CoachReviewStudio({
   onRequestOpenStats,
 }: CoachReviewStudioProps) {
   const dict = useMemo(() => getUiDict(lang), [lang]);
-  const classMeta = useMemo<
-    Record<CoachMoveClass, { symbol: string; label: string; colorClass: string; badgeBg: string }>
-  >(
+  const normLang = normalizeUiLang(lang);
+  const isIt = normLang === 'it';
+
+  const depthLabels = useMemo<Record<StockfishDepthPreset, { label: string; short: string }>>(
     () => ({
-      book: {
-        symbol: 'B',
-        label: dict.mqBook,
-        colorClass: 'text-[#D2B088]',
-        badgeBg: 'bg-[#A88865]',
+      fast: {
+        label: isIt ? 'Veloce (Prof. 9)' : 'Fast (Depth 9)',
+        short: isIt ? 'Veloce' : 'Fast',
       },
-      brilliant: {
-        symbol: '!!',
-        label: dict.mqBrilliant,
-        colorClass: 'text-[#26D0C9]',
-        badgeBg: 'bg-[#1BACA6]',
+      balanced: {
+        label: isIt ? 'Bilanciata (Prof. 12)' : 'Balanced (Depth 12)',
+        short: isIt ? 'Standard' : 'Balanced',
       },
-      great: {
-        symbol: '!',
-        label: dict.mqGreat,
-        colorClass: 'text-[#7AB3E0]',
-        badgeBg: 'bg-[#5C8BB0]',
-      },
-      good: {
-        symbol: '✓',
-        label: dict.mqGood,
-        colorClass: 'text-[#9ED16A]',
-        badgeBg: 'bg-[#81B64C]',
-      },
-      inaccuracy: {
-        symbol: '?!',
-        label: dict.mqInaccuracy,
-        colorClass: 'text-[#E7C666]',
-        badgeBg: 'bg-[#B69330]',
-      },
-      mistake: {
-        symbol: '?',
-        label: dict.mqMistake,
-        colorClass: 'text-[#F5A84B]',
-        badgeBg: 'bg-[#E6912C]',
-      },
-      blunder: {
-        symbol: '??',
-        label: dict.mqBlunder,
-        colorClass: 'text-[#F16562]',
-        badgeBg: 'bg-[#CA3431]',
-      },
-      missed_win: {
-        symbol: '✕',
-        label: dict.mqMissedWin,
-        colorClass: 'text-[#F59E0B]',
-        badgeBg: 'bg-[#D97706]',
+      deep: {
+        label: isIt ? 'Profonda (Prof. 15)' : 'Deep (Depth 15)',
+        short: isIt ? 'Profonda' : 'Deep',
       },
     }),
-    [dict]
+    [isIt]
   );
 
+  const [depthPreset, setDepthPreset] = useState<StockfishDepthPreset>('balanced');
   const [pgnDraft, setPgnDraft] = useState('');
   const [pgnColor, setPgnColor] = useState<PieceColor>('w');
   const [pgnError, setPgnError] = useState<string | null>(null);
@@ -234,6 +371,7 @@ export function CoachReviewStudio({
   const [userHighlights, setUserHighlights] = useState<BoardHighlight[]>([]);
   const [quizTargetPly, setQuizTargetPly] = useState<number>(-1);
   const [lastStudentAttempt, setLastStudentAttempt] = useState<StudentAttemptEvaluation | null>(null);
+  const [isEvaluatingQuizMove, setIsEvaluatingQuizMove] = useState<boolean>(false);
   const [flipped, setFlipped] = useState(false);
 
   const [variation, setVariation] = useState<VariationPreviewState | null>(null);
@@ -245,6 +383,9 @@ export function CoachReviewStudio({
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const activeRunIdRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const chatFetchAbortRef = useRef<AbortController | null>(null);
+  const lastParsedInputRef = useRef<ParsedGameInput | null>(null);
   const autoLaunchedKeyRef = useRef<string>('');
   const onSaveReviewRef = useRef(onSaveReview);
 
@@ -253,8 +394,60 @@ export function CoachReviewStudio({
   }, [onSaveReview]);
 
   useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      chatFetchAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatEntries]);
+  }, [chatEntries, isCoachThinking]);
+
+  const playerProfileStats = useMemo(() => {
+    if (!savedReviews || savedReviews.length === 0) return null;
+    const recentSlice = savedReviews.slice(0, Math.min(3, savedReviews.length));
+    const olderSlice = savedReviews.slice(Math.min(3, savedReviews.length));
+    const avgAccuracy = Math.round(
+      savedReviews.reduce((s, r) => s + r.accuracyPct, 0) / savedReviews.length
+    );
+    const recentAccuracy = Math.round(
+      recentSlice.reduce((s, r) => s + r.accuracyPct, 0) / recentSlice.length
+    );
+    const olderAccuracy =
+      olderSlice.length > 0
+        ? Math.round(olderSlice.reduce((s, r) => s + r.accuracyPct, 0) / olderSlice.length)
+        : undefined;
+    const wins = savedReviews.filter((r) => r.result === 'win').length;
+    const winRatePct = Math.round((wins / savedReviews.length) * 100);
+    const avgBlunders = Number(
+      (savedReviews.reduce((s, r) => s + r.blunderCount, 0) / savedReviews.length).toFixed(1)
+    );
+    const avgMistakes = Number(
+      (savedReviews.reduce((s, r) => s + r.mistakeCount, 0) / savedReviews.length).toFixed(1)
+    );
+
+    const openingMap = new Map<string, number>();
+    for (const r of savedReviews) {
+      const name = translateOpeningName(r.openingName, lang);
+      openingMap.set(name, (openingMap.get(name) || 0) + 1);
+    }
+    const topOpenings = Array.from(openingMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([name]) => name);
+
+    return {
+      gamesAnalyzed: savedReviews.length,
+      avgAccuracy,
+      recentAccuracy,
+      olderAccuracy,
+      winRatePct,
+      topOpenings,
+      avgBlunders,
+      avgMistakes,
+    };
+  }, [savedReviews, lang]);
 
   const applyCoachResponse = useCallback(
     (
@@ -298,7 +491,13 @@ export function CoachReviewStudio({
   );
 
   const runAnalysisPipeline = useCallback(
-    async (parsed: ParsedGameInput) => {
+    async (parsed: ParsedGameInput, overridePreset?: StockfishDepthPreset) => {
+      const presetToUse = overridePreset || depthPreset;
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      lastParsedInputRef.current = parsed;
+
       const runId = ++activeRunIdRef.current;
       setShowImportPanel(false);
       setAnalyzing(true);
@@ -306,6 +505,7 @@ export function CoachReviewStudio({
       setAnalysis(null);
       setChatEntries([]);
       setIsCoachThinking(false);
+      setIsEvaluatingQuizMove(false);
       setVariation(null);
       setLastStudentAttempt(null);
       setQuizTargetPly(-1);
@@ -321,9 +521,10 @@ export function CoachReviewStudio({
             if (activeRunIdRef.current !== runId) return;
             setProgress({ done, total });
           },
-          lang
+          lang,
+          { depthPreset: presetToUse, signal: controller.signal }
         );
-        if (activeRunIdRef.current !== runId) return;
+        if (activeRunIdRef.current !== runId || controller.signal.aborted) return;
 
         setAnalysis(result);
         setAnalyzing(false);
@@ -333,13 +534,13 @@ export function CoachReviewStudio({
         const debrief = generateOpeningDebrief(result, myElo, lang);
         applyCoachResponse(result, debrief);
       } catch (err: unknown) {
-        if (activeRunIdRef.current !== runId) return;
+        if (activeRunIdRef.current !== runId || controller.signal.aborted) return;
         setAnalyzing(false);
         setPgnError(err instanceof Error ? err.message : dict.coachAnalysisError);
         setShowImportPanel(true);
       }
     },
-    [applyCoachResponse, myElo, lang, dict.coachAnalysisError]
+    [applyCoachResponse, myElo, lang, dict.coachAnalysisError, depthPreset]
   );
 
   useEffect(() => {
@@ -434,10 +635,31 @@ export function CoachReviewStudio({
     void runAnalysisPipeline(res.parsed);
   }
 
+  function handleSelectDepthPreset(nextPreset: StockfishDepthPreset) {
+    setDepthPreset(nextPreset);
+    if (analysis && !analyzing && lastParsedInputRef.current) {
+      void runAnalysisPipeline(lastParsedInputRef.current, nextPreset);
+    }
+  }
+
   const focusedMove: AnalyzedMove | null = useMemo(() => {
     if (!analysis || focusedPly < 0 || focusedPly >= analysis.moves.length) return null;
     return analysis.moves[focusedPly];
   }, [analysis, focusedPly]);
+
+  const allMovesCompact = useMemo(() => {
+    if (!analysis || analysis.moves.length === 0) return '';
+    const tokens: string[] = [];
+    for (let i = 0; i < analysis.moves.length; i += 2) {
+      const w = analysis.moves[i];
+      const b = analysis.moves[i + 1];
+      const pair = b
+        ? `${w.moveNumber}. ${w.san}${w.cpLoss >= 80 ? `[${w.classification}]` : ''} ${b.san}${b.cpLoss >= 80 ? `[${b.classification}]` : ''}`
+        : `${w.moveNumber}. ${w.san}${w.cpLoss >= 80 ? `[${w.classification}]` : ''}`;
+      tokens.push(pair);
+    }
+    return tokens.join(' ').slice(0, 1400);
+  }, [analysis]);
 
   const gameMovesForBoard: GameMove[] | undefined = useMemo(() => {
     if (!analysis || variation || lastStudentAttempt) return undefined;
@@ -512,13 +734,11 @@ export function CoachReviewStudio({
         // fallback handled below
       }
       const arrows: BoardArrow[] = [];
-      if (showBestArrow && focusedMove.bestMoveFrom !== lastStudentAttempt.from) {
-        arrows.push({
-          from: focusedMove.bestMoveFrom,
-          to: focusedMove.bestMoveTo,
-          color: 'green',
-        });
-      } else if (showBestArrow && focusedMove.bestMoveTo !== lastStudentAttempt.to) {
+      if (
+        showBestArrow &&
+        (focusedMove.bestMoveFrom !== lastStudentAttempt.from ||
+          focusedMove.bestMoveTo !== lastStudentAttempt.to)
+      ) {
         arrows.push({
           from: focusedMove.bestMoveFrom,
           to: focusedMove.bestMoveTo,
@@ -540,12 +760,12 @@ export function CoachReviewStudio({
           to: lastStudentAttempt.to,
           quality:
             lastStudentAttempt.verdict === 'exact_best'
-              ? ('great' as MoveQuality)
+              ? ('best' as const)
               : lastStudentAttempt.verdict === 'strong_alternative'
-                ? ('good' as MoveQuality)
+                ? ('excellent' as const)
                 : lastStudentAttempt.verdict === 'blunder'
-                  ? ('blunder' as MoveQuality)
-                  : ('mistake' as MoveQuality),
+                  ? ('blunder' as const)
+                  : ('mistake' as const),
         },
         arrows,
       };
@@ -563,7 +783,12 @@ export function CoachReviewStudio({
     const isQuizHere = quizTargetPly === focusedMove.ply;
     const effectiveState = isQuizHere ? 'before_move' : boardState;
 
-    const pushFollowUpArrow = (arrows: BoardArrow[], startFen: string, firstSan: string, secondSan?: string) => {
+    const pushFollowUpArrow = (
+      arrows: BoardArrow[],
+      startFen: string,
+      firstSan: string,
+      secondSan?: string
+    ) => {
       if (!secondSan) return;
       try {
         const ch = new Chess(startFen);
@@ -602,7 +827,12 @@ export function CoachReviewStudio({
             color: 'red',
           });
         } else if (focusedMove.bestPvSan.length >= 2) {
-          pushFollowUpArrow(arrows, focusedMove.fenBefore, focusedMove.bestMoveSan, focusedMove.bestPvSan[1]);
+          pushFollowUpArrow(
+            arrows,
+            focusedMove.fenBefore,
+            focusedMove.bestMoveSan,
+            focusedMove.bestPvSan[1]
+          );
         }
       }
       return {
@@ -615,7 +845,11 @@ export function CoachReviewStudio({
 
     const arrows: BoardArrow[] = [];
     if (!isQuizHere && showBestArrow) {
-      if (focusedMove.bestMoveSan !== focusedMove.san && focusedMove.bestMoveFrom && focusedMove.bestMoveTo) {
+      if (
+        focusedMove.bestMoveSan !== focusedMove.san &&
+        focusedMove.bestMoveFrom &&
+        focusedMove.bestMoveTo
+      ) {
         arrows.push({
           from: focusedMove.bestMoveFrom,
           to: focusedMove.bestMoveTo,
@@ -639,7 +873,12 @@ export function CoachReviewStudio({
           color: 'green',
         });
         if (focusedMove.bestPvSan.length >= 2) {
-          pushFollowUpArrow(arrows, focusedMove.fenBefore, focusedMove.bestMoveSan, focusedMove.bestPvSan[1]);
+          pushFollowUpArrow(
+            arrows,
+            focusedMove.fenBefore,
+            focusedMove.bestMoveSan,
+            focusedMove.bestPvSan[1]
+          );
         }
       }
     }
@@ -650,7 +889,7 @@ export function CoachReviewStudio({
       lastMove: {
         from: focusedMove.from,
         to: focusedMove.to,
-        quality: mapClassToBoardQuality(focusedMove.classification),
+        quality: focusedMove.classification,
       },
       arrows,
     };
@@ -668,7 +907,6 @@ export function CoachReviewStudio({
 
   const handleBoardArrowsChange = useCallback(
     (nextArrows: BoardArrow[]) => {
-      // Preserve engine arrows and user-drawn review arrows on accidental board clicks when engine arrows are active
       if (nextArrows.length === 0 && boardView.arrows.length > 0 && !arrowMode) {
         return;
       }
@@ -701,7 +939,8 @@ export function CoachReviewStudio({
     analysis &&
       focusedMove &&
       quizTargetPly === focusedMove.ply &&
-      !variation
+      !variation &&
+      !isEvaluatingQuizMove
   );
 
   function jumpToPly(ply: number, mode: 'before_move' | 'after_move' = 'after_move') {
@@ -718,18 +957,25 @@ export function CoachReviewStudio({
     }
   }
 
-  function startBestVariationPreview(move: AnalyzedMove) {
+  async function startBestVariationPreview(move: AnalyzedMove): Promise<string[]> {
     let ch: Chess;
     try {
       ch = new Chess(move.fenBefore);
     } catch {
-      return;
+      return move.bestPvSan;
     }
+
+    const runIdAtStart = activeRunIdRef.current;
+    const computed =
+      move.bestPvSan.length > 2
+        ? move.bestPvSan
+        : await getMoveVariationWithStockfish(move).catch(() => getMoveVariationOnDemand(move));
+    if (activeRunIdRef.current !== runIdAtStart) return [];
+
     const fens: string[] = [move.fenBefore];
     const sans: string[] = [];
     const movesMeta: Array<{ from: string; to: string }> = [];
 
-    const computed = getMoveVariationOnDemand(move);
     const line = computed.length > 0 ? computed : [move.bestMoveSan];
     for (const san of line.slice(0, 6)) {
       try {
@@ -743,7 +989,7 @@ export function CoachReviewStudio({
       }
     }
 
-    if (sans.length === 0) return;
+    if (sans.length === 0) return line;
     setQuizTargetPly(-1);
     setLastStudentAttempt(null);
     setVariation({
@@ -755,6 +1001,7 @@ export function CoachReviewStudio({
       stepIndex: 1,
     });
     playSoundForSan(sans[0]);
+    return sans;
   }
 
   function stepVariation(delta: number) {
@@ -766,38 +1013,48 @@ export function CoachReviewStudio({
     }
   }
 
-  function handleStudentQuizMove(
+  async function handleStudentQuizMove(
     from: string,
     to: string,
     promotion?: 'q' | 'r' | 'b' | 'n'
   ) {
     if (!analysis || !focusedMove || !isQuizActive) return;
-    const evaluation = evaluateStudentMoveOnPosition(
-      focusedMove.fenBefore,
-      from,
-      to,
-      promotion,
-      focusedMove.bestMoveSan,
-      focusedMove.evalBeforeWhiteCp
-    );
-    if (!evaluation) return;
+    const runIdAtStart = activeRunIdRef.current;
+    setIsEvaluatingQuizMove(true);
 
-    playSoundForSan(evaluation.san);
-    setLastStudentAttempt(evaluation);
+    try {
+      const evaluation = await evaluateStudentMoveWithStockfish(
+        focusedMove.fenBefore,
+        from,
+        to,
+        promotion,
+        focusedMove.bestMoveSan,
+        focusedMove.evalBeforeWhiteCp,
+        STOCKFISH_PRESETS[depthPreset].depth
+      );
+      if (!evaluation || activeRunIdRef.current !== runIdAtStart) return;
 
-    const userMsg: CoachChatEntry = {
-      id: `student_${Date.now()}`,
-      role: 'student',
-      text: `${dict.coachTryPrefix} ${focusedMove.moveNumber}${focusedMove.color === 'w' ? '.' : '...'} ${evaluation.san}`,
-    };
-    setChatEntries((prev) => [...prev, userMsg]);
+      playSoundForSan(evaluation.san);
+      setLastStudentAttempt(evaluation);
 
-    const feedback = generateStudentMoveFeedback(focusedMove, evaluation, analysis, myElo, lang);
-    applyCoachResponse(analysis, feedback, { preserveAttempt: true });
+      const userMsg: CoachChatEntry = {
+        id: `student_${Date.now()}`,
+        role: 'student',
+        text: `${dict.coachTryPrefix} ${focusedMove.moveNumber}${focusedMove.color === 'w' ? '.' : '...'} ${evaluation.san}`,
+      };
+      setChatEntries((prev) => [...prev, userMsg]);
+
+      const feedback = generateStudentMoveFeedback(focusedMove, evaluation, analysis, myElo, lang);
+      applyCoachResponse(analysis, feedback, { preserveAttempt: true });
+    } finally {
+      if (activeRunIdRef.current === runIdAtStart) {
+        setIsEvaluatingQuizMove(false);
+      }
+    }
   }
 
   async function handleSendChat(rawText: string) {
-    if (!analysis) return;
+    if (!analysis || isCoachThinking) return;
     const clean = rawText.trim();
     if (!clean) return;
     setChatInput('');
@@ -809,6 +1066,14 @@ export function CoachReviewStudio({
     };
     const nextHistory = [...chatEntries, studentEntry];
     setChatEntries(nextHistory);
+
+    const historySlice = nextHistory.slice(-8).map((h) => ({
+      role: h.role,
+      text: h.text,
+    }));
+    const variationCtx = variation
+      ? { label: variation.label, sans: variation.sans, stepIndex: variation.stepIndex }
+      : null;
 
     const lower = clean.toLowerCase();
     const isVariationAsk =
@@ -826,8 +1091,7 @@ export function CoachReviewStudio({
       lower.includes('show variation');
 
     if (isVariationAsk && focusedMove) {
-      startBestVariationPreview(focusedMove);
-      const line = getMoveVariationOnDemand(focusedMove);
+      const line = await startBestVariationPreview(focusedMove);
       const pvText = line.length > 0 ? line.join(' ') : focusedMove.bestMoveSan;
       const moveRef = `${focusedMove.moveNumber}${focusedMove.color === 'w' ? '.' : '...'}`;
       setChatEntries((prev) => [
@@ -845,7 +1109,6 @@ export function CoachReviewStudio({
       return;
     }
 
-    // Immediate local execution for explicit board navigation/quiz UI commands
     const isDirectUiAction =
       lower === dict.coachShowSolutionAsk.toLowerCase() ||
       lower === dict.coachNextDecisiveChip.toLowerCase() ||
@@ -867,6 +1130,10 @@ export function CoachReviewStudio({
         playerElo: myElo,
         lang,
         boardState,
+        savedReviews,
+        currentFen: boardView.fen,
+        chatHistory: historySlice,
+        variationContext: variationCtx,
       });
       applyCoachResponse(analysis, reply);
       return;
@@ -874,7 +1141,15 @@ export function CoachReviewStudio({
 
     const runIdAtSend = activeRunIdRef.current;
     setIsCoachThinking(true);
+    let livePositionEval: LivePositionEvalContext | null = null;
     try {
+      livePositionEval = await computeLiveCoachStockfishEval(
+        boardView.fen,
+        clean,
+        chatEntries
+      );
+      if (activeRunIdRef.current !== runIdAtSend) return;
+
       const windowStart = Math.max(0, focusedPly - 8);
       const windowEnd = Math.min(analysis.moves.length, focusedPly + 5);
       const recentMoves = analysis.moves.slice(windowStart, windowEnd).map((m) => ({
@@ -888,64 +1163,85 @@ export function CoachReviewStudio({
       const myStats = analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
       const oppStats = analysis.playerColor === 'w' ? analysis.blackStats : analysis.whiteStats;
 
-      const res = await fetch('/api/coach-chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: clean,
-          lang,
-          playerElo: myElo,
-          boardState,
-          currentFen: boardView.fen,
-          isQuizActive,
-          analysisSummary: {
-            whiteUsername: analysis.whiteUsername,
-            blackUsername: analysis.blackUsername,
-            playerColor: analysis.playerColor,
-            openingEco: analysis.openingEco,
-            openingName: translateOpeningName(analysis.openingName, lang),
-            resultLabel: analysis.resultLabel,
-            whiteAccuracy: analysis.whiteStats.accuracyPct,
-            blackAccuracy: analysis.blackStats.accuracyPct,
-            whiteMistakes: analysis.playerColor === 'w' ? myStats.mistake : oppStats.mistake,
-            whiteBlunders: analysis.playerColor === 'w' ? myStats.blunder : oppStats.blunder,
-            blackMistakes: analysis.playerColor === 'b' ? myStats.mistake : oppStats.mistake,
-            blackBlunders: analysis.playerColor === 'b' ? myStats.blunder : oppStats.blunder,
-          },
-          focusedMove: focusedMove
-            ? {
-                ply: focusedMove.ply,
-                moveNumber: focusedMove.moveNumber,
-                color: focusedMove.color,
-                san: focusedMove.san,
-                bestMoveSan: focusedMove.bestMoveSan,
-                classification: focusedMove.classification,
-                cpLoss: focusedMove.cpLoss,
-                evalBeforeWhiteCp: focusedMove.evalBeforeWhiteCp,
-                evalAfterWhiteCp: focusedMove.evalAfterWhiteCp,
-                mateBefore: focusedMove.mateBefore,
-                mateAfter: focusedMove.mateAfter,
-                bestPvSan: focusedMove.bestPvSan.slice(0, 6),
-                playedPvSan: focusedMove.playedPvSan.slice(0, 5),
-                tacticalNote: focusedMove.tacticalNote,
-              }
-            : null,
-          recentMoves,
-          keyMoments: analysis.decisiveMoments.slice(0, 10).map((m) => ({
-            ply: m.ply,
-            moveNumber: m.moveNumber,
-            color: m.color,
-            san: m.san,
-            bestMoveSan: m.bestMoveSan,
-            classification: m.classification,
-            cpLoss: m.cpLoss,
-          })),
-          chatHistory: nextHistory.slice(-6).map((h) => ({
-            role: h.role,
-            text: h.text,
-          })),
-        }),
-      });
+      chatFetchAbortRef.current?.abort();
+      const fetchController = new AbortController();
+      chatFetchAbortRef.current = fetchController;
+      const fetchTimer = window.setTimeout(() => fetchController.abort(), 17500);
+      let res: Response;
+      try {
+        res = await fetch('/api/coach-chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: fetchController.signal,
+          body: JSON.stringify({
+            question: clean,
+            lang,
+            playerElo: myElo,
+            boardState,
+            currentFen: boardView.fen,
+            isQuizActive,
+            engineInfo: {
+              engineSource: analysis.engineSource || 'stockfish',
+              analysisDepth: analysis.analysisDepth || STOCKFISH_PRESETS[depthPreset].depth,
+            },
+            playerProfileStats,
+            analysisSummary: {
+              whiteUsername: analysis.whiteUsername,
+              blackUsername: analysis.blackUsername,
+              playerColor: analysis.playerColor,
+              openingEco: analysis.openingEco,
+              openingName: translateOpeningName(analysis.openingName, lang),
+              resultLabel: analysis.resultLabel,
+              whiteAccuracy: analysis.whiteStats.accuracyPct,
+              blackAccuracy: analysis.blackStats.accuracyPct,
+              whiteMistakes: analysis.playerColor === 'w' ? myStats.mistake : oppStats.mistake,
+              whiteBlunders: analysis.playerColor === 'w' ? myStats.blunder : oppStats.blunder,
+              blackMistakes: analysis.playerColor === 'b' ? myStats.mistake : oppStats.mistake,
+              blackBlunders: analysis.playerColor === 'b' ? myStats.blunder : oppStats.blunder,
+              playerOpeningAcc: myStats.openingAcc,
+              playerMiddlegameAcc: myStats.middlegameAcc,
+              playerEndgameAcc: myStats.endgameAcc,
+            },
+            focusedMove: focusedMove
+              ? {
+                  ply: focusedMove.ply,
+                  moveNumber: focusedMove.moveNumber,
+                  color: focusedMove.color,
+                  san: focusedMove.san,
+                  bestMoveSan: focusedMove.bestMoveSan,
+                  classification: focusedMove.classification,
+                  cpLoss: focusedMove.cpLoss,
+                  evalBeforeWhiteCp: focusedMove.evalBeforeWhiteCp,
+                  evalAfterWhiteCp: focusedMove.evalAfterWhiteCp,
+                  mateBefore: focusedMove.mateBefore,
+                  mateAfter: focusedMove.mateAfter,
+                  bestPvSan: focusedMove.bestPvSan.slice(0, 6),
+                  playedPvSan: focusedMove.playedPvSan.slice(0, 5),
+                  tacticalNote: focusedMove.tacticalNote,
+                }
+              : null,
+            recentMoves,
+            allMovesCompact,
+            keyMoments: analysis.decisiveMoments.slice(0, 10).map((m) => ({
+              ply: m.ply,
+              moveNumber: m.moveNumber,
+              color: m.color,
+              san: m.san,
+              bestMoveSan: m.bestMoveSan,
+              classification: m.classification,
+              cpLoss: m.cpLoss,
+            })),
+            chatHistory: historySlice,
+            livePositionEval,
+            variationContext: variationCtx,
+          }),
+        });
+      } finally {
+        window.clearTimeout(fetchTimer);
+        if (chatFetchAbortRef.current === fetchController) {
+          chatFetchAbortRef.current = null;
+        }
+      }
 
       if (activeRunIdRef.current !== runIdAtSend) return;
 
@@ -985,6 +1281,11 @@ export function CoachReviewStudio({
       playerElo: myElo,
       lang,
       boardState,
+      savedReviews,
+      currentFen: boardView.fen,
+      chatHistory: historySlice,
+      livePositionEval,
+      variationContext: variationCtx,
     });
     applyCoachResponse(analysis, reply);
   }
@@ -995,6 +1296,34 @@ export function CoachReviewStudio({
     void handleSendChat(
       `${dict.coachExplainMoveAsk} ${focusedMove.moveNumber}${focusedMove.color === 'w' ? '.' : '...'} ${focusedMove.san}`
     );
+  }
+
+  function renderFormattedCoachText(text: string): React.ReactNode {
+    const parts = text.split(/(\*\*[^*]+\*\*)/g);
+    return parts.map((part, idx) => {
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        const inner = part.slice(2, -2);
+        const tokenTarget = analysis ? extractMoveTokenTarget(inner, analysis.moves) : null;
+        if (tokenTarget) {
+          return (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => jumpToPly(tokenTarget.ply, tokenTarget.mode)}
+              className="inline-flex items-center px-1 py-0.2 rounded bg-[#2F3A26] hover:bg-[#3F4E32] text-[#A9DC76] font-mono-tabular font-bold transition-colors duration-150 underline decoration-[#81B64C]/50 underline-offset-2"
+            >
+              {inner}
+            </button>
+          );
+        }
+        return (
+          <strong key={idx} className="font-bold text-white">
+            {inner}
+          </strong>
+        );
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
   }
 
   const movePairs = useMemo(() => {
@@ -1032,7 +1361,7 @@ export function CoachReviewStudio({
             <button
               type="button"
               onClick={analysis ? () => setShowImportPanel(false) : onBackToLobby}
-              className="px-3 py-1.5 rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5"
+              className="px-3.5 py-2 min-h-[40px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>{analysis ? dict.coachBackToReview : dict.lobby}</span>
@@ -1051,7 +1380,7 @@ export function CoachReviewStudio({
           <button
             type="button"
             onClick={onRequestOpenStats}
-            className="px-3.5 py-2 rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5"
+            className="px-4 py-2 min-h-[40px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <TrendingUp className="w-3.5 h-3.5 text-[#81B64C]" />
             <span>{dict.coachPersonalStats}</span>
@@ -1074,12 +1403,12 @@ export function CoachReviewStudio({
                     setPgnColor('w');
                     setPgnError(null);
                   }}
-                  className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#DAD9D7] inline-flex items-center gap-1"
+                  className="px-3 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#DAD9D7] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                 >
                   <Sparkles className="w-3 h-3 text-[#81B64C]" />
                   <span>{dict.coachLoadExample}</span>
                 </button>
-                <label className="cursor-pointer px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#DAD9D7] inline-flex items-center gap-1">
+                <label className="cursor-pointer px-3 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#DAD9D7] inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                   <FileUp className="w-3 h-3 text-[#81B64C]" />
                   <span>{dict.coachFilePgn}</span>
                   <input
@@ -1107,35 +1436,57 @@ export function CoachReviewStudio({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="flex items-center gap-2 text-xs">
-                <span className="text-[#9E9D9A] font-semibold">{dict.coachAnalyzeSide}</span>
-                <button
-                  type="button"
-                  onClick={() => setPgnColor('w')}
-                  className={`px-3 py-1.5 rounded font-bold border ${
-                    pgnColor === 'w'
-                      ? 'bg-[#F3F3F2] text-[#21201D] border-[#F3F3F2]'
-                      : 'bg-[#21201D] text-[#BABABA] border-[#3C3A36]'
-                  }`}
-                >
-                  {dict.colorWhite}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPgnColor('b')}
-                  className={`px-3 py-1.5 rounded font-bold border ${
-                    pgnColor === 'b'
-                      ? 'bg-[#1B1917] text-white border-[#81B64C]'
-                      : 'bg-[#21201D] text-[#BABABA] border-[#3C3A36]'
-                  }`}
-                >
-                  {dict.colorBlack}
-                </button>
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[#9E9D9A] font-semibold">{dict.coachAnalyzeSide}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPgnColor('w')}
+                    className={`px-3 py-1.5 rounded font-bold border whitespace-nowrap ${
+                      pgnColor === 'w'
+                        ? 'bg-[#F3F3F2] text-[#21201D] border-[#F3F3F2]'
+                        : 'bg-[#21201D] text-[#BABABA] border-[#3C3A36]'
+                    }`}
+                  >
+                    {dict.colorWhite}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPgnColor('b')}
+                    className={`px-3 py-1.5 rounded font-bold border whitespace-nowrap ${
+                      pgnColor === 'b'
+                        ? 'bg-[#1B1917] text-white border-[#81B64C]'
+                        : 'bg-[#21201D] text-[#BABABA] border-[#3C3A36]'
+                    }`}
+                  >
+                    {dict.colorBlack}
+                  </button>
+                </div>
+
+                {/* Stockfish Depth Selector */}
+                <div className="flex items-center gap-1 bg-[#21201D] p-1 rounded border border-[#3C3A36]">
+                  <Cpu className="w-3.5 h-3.5 text-[#81B64C] ml-1.5 mr-0.5 shrink-0" />
+                  {(['fast', 'balanced', 'deep'] as StockfishDepthPreset[]).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setDepthPreset(preset)}
+                      title={depthLabels[preset].label}
+                      className={`px-2.5 py-1 rounded text-[11px] font-bold transition-colors whitespace-nowrap ${
+                        depthPreset === preset
+                          ? 'bg-[#81B64C] text-[#17210D]'
+                          : 'text-[#BABABA] hover:text-white'
+                      }`}
+                    >
+                      {depthLabels[preset].short}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <button
                 type="submit"
-                className="px-5 py-2.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-white text-xs font-extrabold border-b-2 border-[#5D8A32] inline-flex items-center gap-2"
+                className="px-5 py-2.5 min-h-[42px] rounded bg-[#81B64C] hover:bg-[#95C85E] text-[#142009] text-xs font-extrabold border-b-2 border-[#5D8A32] inline-flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 <GraduationCap className="w-4 h-4" />
                 <span>{dict.coachStartReviewBtn}</span>
@@ -1146,10 +1497,10 @@ export function CoachReviewStudio({
           {/* Right: Recent Saved Analyses */}
           <div className="lg:col-span-5 bg-[#262421] border border-[#3C3A36] rounded-md overflow-hidden">
             <div className="px-4 py-3 bg-[#21201D] border-b border-[#3C3A36] flex items-center justify-between">
-              <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#BABABA]">
+              <h2 className="text-xs font-extrabold tracking-wide text-[#DAD9D7]">
                 {dict.coachRecentTitle}
               </h2>
-              <span className="text-xs font-mono-tabular text-[#9E9D9A]">
+              <span className="text-xs font-mono-tabular tabular-nums text-[#9E9D9A]">
                 {savedReviews.length}
               </span>
             </div>
@@ -1176,10 +1527,14 @@ export function CoachReviewStudio({
                         {translateOpeningName(rev.openingName, lang)} · {rev.movesCount} {dict.movesWord}
                       </p>
                     </div>
-                    <div className="text-right shrink-0 font-mono-tabular">
+                    <div className="text-right shrink-0 font-mono-tabular tabular-nums">
                       <p className="text-xs font-extrabold text-[#81B64C]">{rev.accuracyPct}%</p>
                       <p className="text-[10px] text-[#9E9D9A]">
-                        {rev.result === 'win' ? dict.statsWonLabel : rev.result === 'loss' ? dict.statsLostLabel : dict.statsDrawnLabel}
+                        {rev.result === 'win'
+                          ? dict.statsWonLabel
+                          : rev.result === 'loss'
+                            ? dict.statsLostLabel
+                            : dict.statsDrawnLabel}
                       </p>
                     </div>
                   </button>
@@ -1207,7 +1562,7 @@ export function CoachReviewStudio({
               {dict.coachAnalyzingTitle}
             </h2>
             <p className="text-xs text-[#9E9D9A] mt-1">
-              {dict.coachAnalyzingDesc}
+              {dict.coachAnalyzingDesc} · Stockfish {depthLabels[depthPreset].label}
             </p>
           </div>
           <div className="w-full h-2.5 bg-[#21201D] rounded overflow-hidden border border-[#3C3A36]">
@@ -1216,7 +1571,7 @@ export function CoachReviewStudio({
               style={{ width: `${pct}%` }}
             />
           </div>
-          <p className="text-xs font-mono-tabular text-[#BABABA]">
+          <p className="text-xs font-mono-tabular tabular-nums text-[#BABABA]">
             {dict.coachMoveProgress
               .replace('{done}', String(progress.done))
               .replace('{total}', String(progress.total || '?'))
@@ -1225,11 +1580,12 @@ export function CoachReviewStudio({
           <button
             type="button"
             onClick={() => {
+              abortControllerRef.current?.abort();
               activeRunIdRef.current += 1;
               setAnalyzing(false);
               setShowImportPanel(true);
             }}
-            className="px-3 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[11px] font-bold text-[#DAD9D7]"
+            className="px-4 py-2 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[11px] font-bold text-[#DAD9D7]"
           >
             {dict.coachCancelImport}
           </button>
@@ -1246,16 +1602,39 @@ export function CoachReviewStudio({
     analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
   const oppSideStats =
     analysis.playerColor === 'w' ? analysis.blackStats : analysis.whiteStats;
+  const focusedMeta = focusedMove ? getQualityMeta(focusedMove.classification, lang) : null;
+
+  const summaryRows: Array<{
+    cls: CoachMoveClass;
+    wVal: number;
+    bVal: number;
+  }> = [
+    { cls: 'brilliant', wVal: analysis.whiteStats.brilliant, bVal: analysis.blackStats.brilliant },
+    { cls: 'great', wVal: analysis.whiteStats.great, bVal: analysis.blackStats.great },
+    { cls: 'best', wVal: analysis.whiteStats.best, bVal: analysis.blackStats.best },
+    { cls: 'excellent', wVal: analysis.whiteStats.excellent, bVal: analysis.blackStats.excellent },
+    { cls: 'good', wVal: analysis.whiteStats.good, bVal: analysis.blackStats.good },
+    { cls: 'book', wVal: analysis.whiteStats.book, bVal: analysis.blackStats.book },
+    ...(analysis.whiteStats.forced > 0 || analysis.blackStats.forced > 0
+      ? [{ cls: 'forced' as CoachMoveClass, wVal: analysis.whiteStats.forced, bVal: analysis.blackStats.forced }]
+      : []),
+    { cls: 'inaccuracy', wVal: analysis.whiteStats.inaccuracy, bVal: analysis.blackStats.inaccuracy },
+    { cls: 'mistake', wVal: analysis.whiteStats.mistake, bVal: analysis.blackStats.mistake },
+    ...(analysis.whiteStats.missedWin > 0 || analysis.blackStats.missedWin > 0
+      ? [{ cls: 'missed_win' as CoachMoveClass, wVal: analysis.whiteStats.missedWin, bVal: analysis.blackStats.missedWin }]
+      : []),
+    { cls: 'blunder', wVal: analysis.whiteStats.blunder, bVal: analysis.blackStats.blunder },
+  ];
 
   return (
     <div className="max-w-[1220px] mx-auto px-4 sm:px-6 py-4 sm:py-5">
       {/* Studio Top Navigation Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={onBackToLobby}
-            className="px-3 py-1.5 rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5"
+            className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>{dict.lobby}</span>
@@ -1264,21 +1643,47 @@ export function CoachReviewStudio({
             <button
               type="button"
               onClick={onBackToGame}
-              className="px-3 py-1.5 rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7]"
+              className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] whitespace-nowrap shrink-0"
             >
               {dict.coachBackToGame}
             </button>
           )}
-          <span className="text-xs text-[#9E9D9A] font-medium pl-1">
+          <span className="text-xs text-[#9E9D9A] font-medium pl-1 truncate">
             {analysis.openingEco} · {translateOpeningName(analysis.openingName, lang)} · {analysis.resultLabel}
+            {' · '}
+            <span className="text-[#BABABA] tabular-nums">
+              {analysis.engineSource === 'stockfish'
+                ? `Stockfish d${analysis.analysisDepth || STOCKFISH_PRESETS[depthPreset].depth}`
+                : `Search d${analysis.analysisDepth || 4}`}
+            </span>
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Interactive Stockfish Analysis Depth Switcher */}
+          <div className="flex items-center gap-0.5 bg-[#21201D] p-0.5 rounded border border-[#3C3A36]">
+            <Cpu className="w-3.5 h-3.5 text-[#81B64C] ml-1.5 mr-1 shrink-0" />
+            {(['fast', 'balanced', 'deep'] as StockfishDepthPreset[]).map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => handleSelectDepthPreset(preset)}
+                title={depthLabels[preset].label}
+                className={`px-2 py-1 rounded text-[11px] font-bold transition-colors whitespace-nowrap ${
+                  depthPreset === preset
+                    ? 'bg-[#81B64C] text-[#17210D]'
+                    : 'text-[#BABABA] hover:text-white'
+                }`}
+              >
+                {depthLabels[preset].short}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             onClick={() => setShowImportPanel(true)}
-            className="px-3 py-1.5 rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5"
+            className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Upload className="w-3.5 h-3.5 text-[#81B64C]" />
             <span>{dict.coachImportPgnBtn}</span>
@@ -1286,7 +1691,7 @@ export function CoachReviewStudio({
           <button
             type="button"
             onClick={onRequestOpenStats}
-            className="px-3 py-1.5 rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5"
+            className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <TrendingUp className="w-3.5 h-3.5 text-[#81B64C]" />
             <span>{dict.coachStatsBtn}</span>
@@ -1316,7 +1721,7 @@ export function CoachReviewStudio({
                 }}
               />
               <span
-                className={`absolute left-0 right-0 text-center text-[9px] font-extrabold font-mono-tabular px-0.5 leading-tight ${
+                className={`absolute left-0 right-0 text-center text-[9px] font-extrabold font-mono-tabular tabular-nums px-0.5 leading-tight ${
                   evalSnapshot.whitePct >= 50
                     ? orientation === 'w'
                       ? 'bottom-1 text-[#21201D]'
@@ -1345,7 +1750,7 @@ export function CoachReviewStudio({
                     <span className="text-[10px] font-bold text-[#81B64C]">({dict.youTag})</span>
                   )}
                 </div>
-                <span className="font-mono-tabular text-xs font-extrabold text-[#DAD9D7]">
+                <span className="font-mono-tabular tabular-nums text-xs font-extrabold text-[#DAD9D7]">
                   {dict.accuracyLabel} {topStats.accuracyPct}%
                 </span>
               </div>
@@ -1380,7 +1785,7 @@ export function CoachReviewStudio({
                     <span className="text-[10px] font-bold text-[#81B64C]">({dict.youTag})</span>
                   )}
                 </div>
-                <span className="font-mono-tabular text-xs font-extrabold text-[#81B64C]">
+                <span className="font-mono-tabular tabular-nums text-xs font-extrabold text-[#81B64C]">
                   {dict.accuracyLabel} {bottomStats.accuracyPct}%
                 </span>
               </div>
@@ -1404,7 +1809,7 @@ export function CoachReviewStudio({
                         }}
                         className={`px-1.5 py-0.5 rounded mr-1 ${
                           variation.stepIndex === idx + 1
-                            ? 'bg-[#81B64C] text-white font-bold'
+                            ? 'bg-[#81B64C] text-[#142009] font-bold'
                             : 'hover:bg-[#3C3A36]'
                         }`}
                       >
@@ -1418,7 +1823,7 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => stepVariation(-1)}
                     disabled={variation.stepIndex === 0}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
@@ -1426,14 +1831,14 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => stepVariation(1)}
                     disabled={variation.stepIndex >= variation.sans.length}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
                     onClick={() => setVariation(null)}
-                    className="px-2.5 py-1 rounded bg-[#3C3A36] hover:bg-[#4B4843] text-[11px] font-bold text-white"
+                    className="px-2.5 py-1.5 rounded bg-[#3C3A36] hover:bg-[#4B4843] text-[11px] font-bold text-white"
                   >
                     {dict.coachExitVariation}
                   </button>
@@ -1446,7 +1851,7 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => jumpToPly(0, 'before_move')}
                     aria-label={dict.navFirst}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
                   >
                     <ChevronFirst className="w-4 h-4" />
                   </button>
@@ -1461,7 +1866,7 @@ export function CoachReviewStudio({
                     }}
                     disabled={focusedPly === 0 && boardState === 'before_move'}
                     aria-label={dict.navPrev}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
@@ -1478,7 +1883,7 @@ export function CoachReviewStudio({
                       focusedPly >= analysis.moves.length - 1 && boardState === 'after_move'
                     }
                     aria-label={dict.navNext}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
                   >
                     <ChevronRight className="w-4 h-4" />
                   </button>
@@ -1486,7 +1891,7 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => jumpToPly(analysis.moves.length - 1, 'after_move')}
                     aria-label={dict.navLast}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
                   >
                     <ChevronLast className="w-4 h-4" />
                   </button>
@@ -1494,7 +1899,7 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => setFlipped((f) => !f)}
                     aria-label={dict.flipBoard}
-                    className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+                    className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
                   >
                     <RotateCcw className="w-4 h-4" />
                   </button>
@@ -1505,7 +1910,7 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => setShowBestArrow((s) => !s)}
                     title={dict.coachEngineArrowsBtn}
-                    className={`px-2 py-1 rounded text-[11px] font-bold border inline-flex items-center gap-1 transition-colors ${
+                    className={`px-2.5 py-1.5 rounded text-[11px] font-bold border inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                       showBestArrow
                         ? 'bg-[#2B3424] border-[#81B64C]/70 text-[#81B64C]'
                         : 'bg-[#302E2B] border-[#3C3A36] text-[#9E9D9A] hover:text-white'
@@ -1518,7 +1923,7 @@ export function CoachReviewStudio({
                     type="button"
                     onClick={() => setArrowMode((a) => !a)}
                     title={dict.arrowsTooltip}
-                    className={`px-2 py-1 rounded text-[11px] font-bold border inline-flex items-center gap-1 transition-colors ${
+                    className={`px-2.5 py-1.5 rounded text-[11px] font-bold border inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                       arrowMode
                         ? 'bg-[#3C3A36] border-[#F5A84B] text-[#F5A84B]'
                         : 'bg-[#302E2B] border-[#3C3A36] text-[#BABABA] hover:text-white'
@@ -1536,7 +1941,7 @@ export function CoachReviewStudio({
                       }}
                       title={dict.clearArrowsLabel}
                       aria-label={dict.clearArrowsLabel}
-                      className="p-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#BABABA] hover:text-white"
+                      className="p-2 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#BABABA] hover:text-white"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -1544,8 +1949,8 @@ export function CoachReviewStudio({
                   {focusedMove && focusedMove.bestMoveSan !== focusedMove.san && !isQuizActive && (
                     <button
                       type="button"
-                      onClick={() => startBestVariationPreview(focusedMove)}
-                      className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#81B64C]/50 text-[11px] font-bold text-[#81B64C] inline-flex items-center gap-1"
+                      onClick={() => void startBestVariationPreview(focusedMove)}
+                      className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#81B64C]/50 text-[11px] font-bold text-[#81B64C] inline-flex items-center gap-1 whitespace-nowrap"
                     >
                       <Play className="w-3 h-3" />
                       <span>{dict.coachShowVariation} ({focusedMove.bestMoveSan})</span>
@@ -1555,7 +1960,7 @@ export function CoachReviewStudio({
                     <button
                       type="button"
                       onClick={handleAskCoachAboutFocusedMove}
-                      className="px-2.5 py-1 rounded bg-[#81B64C] hover:bg-[#95C85E] text-[11px] font-extrabold text-white inline-flex items-center gap-1"
+                      className="px-3 py-1.5 rounded bg-[#81B64C] hover:bg-[#95C85E] text-[11px] font-extrabold text-[#142009] inline-flex items-center gap-1 whitespace-nowrap"
                     >
                       <MessageSquare className="w-3 h-3" />
                       <span>{dict.coachAskCoach}</span>
@@ -1568,43 +1973,43 @@ export function CoachReviewStudio({
         </div>
 
         {/* RIGHT COLUMN: Tabbed Interactive Coach + Move List + Summary */}
-        <div className="lg:col-span-5 bg-[#262421] border border-[#3C3A36] rounded-md overflow-hidden flex flex-col h-[660px]">
+        <div className="lg:col-span-5 bg-[#262421] border border-[#3C3A36] rounded-md overflow-hidden flex flex-col h-[580px] sm:h-[620px] lg:h-[680px]">
           {/* Studio Tab Selector */}
           <div className="grid grid-cols-3 bg-[#21201D] border-b border-[#3C3A36] text-xs font-extrabold">
             <button
               type="button"
               onClick={() => setRightTab('coach')}
-              className={`py-3 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              className={`py-3 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
                 rightTab === 'coach'
                   ? 'border-[#81B64C] text-white bg-[#262421]'
                   : 'border-transparent text-[#9E9D9A] hover:text-white'
               }`}
             >
-              <GraduationCap className="w-3.5 h-3.5 text-[#81B64C]" />
+              <GraduationCap className="w-3.5 h-3.5 text-[#81B64C] shrink-0" />
               <span>{dict.coachTabCoach}</span>
             </button>
             <button
               type="button"
               onClick={() => setRightTab('moves')}
-              className={`py-3 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              className={`py-3 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
                 rightTab === 'moves'
                   ? 'border-[#81B64C] text-white bg-[#262421]'
                   : 'border-transparent text-[#9E9D9A] hover:text-white'
               }`}
             >
-              <BookOpen className="w-3.5 h-3.5 text-[#D2B088]" />
-              <span>{dict.coachTabMoves} ({analysis.moves.length})</span>
+              <BookOpen className="w-3.5 h-3.5 text-[#D2B088] shrink-0" />
+              <span className="tabular-nums">{dict.coachTabMoves} ({analysis.moves.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setRightTab('summary')}
-              className={`py-3 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+              className={`py-3 px-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
                 rightTab === 'summary'
                   ? 'border-[#81B64C] text-white bg-[#262421]'
                   : 'border-transparent text-[#9E9D9A] hover:text-white'
               }`}
             >
-              <Target className="w-3.5 h-3.5 text-[#E6912C]" />
+              <Target className="w-3.5 h-3.5 text-[#E6912C] shrink-0" />
               <span>{dict.coachTabSummary}</span>
             </button>
           </div>
@@ -1613,27 +2018,25 @@ export function CoachReviewStudio({
           {rightTab === 'coach' && (
             <div className="flex-1 flex flex-col min-h-0">
               {/* Focused Move Engine Banner */}
-              {focusedMove && (
-                <div className="px-3.5 py-2.5 bg-[#21201D] border-b border-[#3C3A36] flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className={`w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] font-extrabold text-white shrink-0 ${
-                        classMeta[focusedMove.classification].badgeBg
-                      }`}
-                    >
-                      {classMeta[focusedMove.classification].symbol}
-                    </span>
+              {focusedMove && focusedMeta && (
+                <div className="px-3.5 py-2.5 bg-[#21201D] border-b border-[#3C3A36] flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <MoveQualityBadge
+                      quality={focusedMove.classification}
+                      size="md"
+                      lang={lang}
+                    />
                     <div className="min-w-0">
                       <p className="text-xs font-bold text-white truncate">
-                        <span className="font-mono-tabular mr-1.5">
+                        <span className="font-mono-tabular tabular-nums mr-1.5">
                           {focusedMove.moveNumber}
                           {focusedMove.color === 'w' ? '.' : '...'} {focusedMove.san}
                         </span>
-                        <span className={classMeta[focusedMove.classification].colorClass}>
-                          {classMeta[focusedMove.classification].label}
+                        <span className={focusedMeta.textClass}>
+                          {focusedMeta.title}
                         </span>
                       </p>
-                      <p className="text-[11px] text-[#9E9D9A] truncate">
+                      <p className="text-[11px] text-[#A8A6A3] truncate">
                         {isQuizActive
                           ? dict.coachFindBestMove
                           : focusedMove.bestMoveSan !== focusedMove.san
@@ -1643,7 +2046,7 @@ export function CoachReviewStudio({
                     </div>
                   </div>
                   {!isQuizActive && focusedMove.cpLoss > 0 && (
-                    <span className="text-[11px] font-mono-tabular text-[#9E9D9A] shrink-0">
+                    <span className="text-[11px] font-mono-tabular tabular-nums text-[#BABABA] shrink-0">
                       -{(focusedMove.cpLoss / 100).toFixed(1)}
                     </span>
                   )}
@@ -1660,15 +2063,22 @@ export function CoachReviewStudio({
                   <button
                     type="button"
                     onClick={() => void handleSendChat(dict.coachShowSolutionAsk)}
-                    className="px-2 py-1 rounded bg-[#21201D] hover:bg-[#3C3A36] text-[11px] font-bold text-[#81B64C] shrink-0"
+                    className="px-2.5 py-1 rounded bg-[#21201D] hover:bg-[#3C3A36] text-[11px] font-bold text-[#9FD668] shrink-0 whitespace-nowrap"
                   >
                     {dict.coachShowSolution}
                   </button>
                 </div>
               )}
 
+              {isEvaluatingQuizMove && (
+                <div className="px-3.5 py-2 bg-[#21201D] border-b border-[#3C3A36] flex items-center gap-2 text-xs text-[#BABABA]">
+                  <Loader2 className="w-3.5 h-3.5 text-[#81B64C] animate-spin" />
+                  <span>{isIt ? 'Stockfish sta verificando la tua mossa...' : 'Stockfish is evaluating your move...'}</span>
+                </div>
+              )}
+
               {/* Chat Conversation Stream */}
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+              <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
                 {chatEntries.map((entry) => (
                   <motion.div
                     key={entry.id}
@@ -1680,26 +2090,26 @@ export function CoachReviewStudio({
                     }`}
                   >
                     <div
-                      className={`max-w-[92%] rounded-md px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-line ${
+                      className={`max-w-[92%] rounded-lg px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-line ${
                         entry.role === 'student'
-                          ? 'bg-[#81B64C] text-white font-semibold'
+                          ? 'bg-[#364D22] border border-[#81B64C]/45 text-[#F4F9EE] font-semibold'
                           : 'bg-[#21201D] border border-[#3C3A36] text-[#EAE9E7]'
                       }`}
                     >
                       {entry.role === 'coach' && (
-                        <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] font-extrabold text-[#81B64C]">
-                          <span className="inline-flex items-center gap-1">
+                        <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px] font-bold text-[#9FD668]">
+                          <span className="inline-flex items-center gap-1.5">
                             <GraduationCap className="w-3.5 h-3.5" />
-                            Coach
+                            <span>Coach</span>
                           </span>
-                            {typeof entry.focusPly === 'number' &&
+                          {typeof entry.focusPly === 'number' &&
                             analysis.moves[entry.focusPly] && (
                               <button
                                 type="button"
                                 onClick={() =>
                                   jumpToPly(entry.focusPly!, 'before_move')
                                 }
-                                className="text-[10px] font-mono-tabular text-[#BABABA] hover:text-white underline"
+                                className="text-[11px] font-mono-tabular tabular-nums text-[#BABABA] hover:text-white underline underline-offset-2"
                               >
                                 {dict.coachPositionWord} {analysis.moves[entry.focusPly].moveNumber}
                                 {analysis.moves[entry.focusPly].color === 'w' ? '.' : '...'}
@@ -1723,7 +2133,7 @@ export function CoachReviewStudio({
                               key={reply}
                               type="button"
                               onClick={() => void handleSendChat(reply)}
-                              className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#45433E] text-[11px] font-semibold text-[#DAD9D7] text-left transition-colors"
+                              className="px-3 py-1.5 rounded-md bg-[#302E2B] hover:bg-[#3C3A36] border border-[#45433E] text-[11px] font-semibold text-[#E2E1DF] text-left transition-transform duration-150 hover:-translate-y-0.5 active:translate-y-0 motion-reduce:transition-none"
                             >
                               {reply}
                             </button>
@@ -1734,8 +2144,12 @@ export function CoachReviewStudio({
                 ))}
                 {isCoachThinking && (
                   <div className="flex items-start">
-                    <div className="rounded-md px-3.5 py-2.5 text-xs bg-[#21201D] border border-[#3C3A36] text-[#BABABA] inline-flex items-center gap-2">
-                      <Loader2 className="w-3.5 h-3.5 text-[#81B64C] animate-spin" />
+                    <div className="rounded-lg px-3.5 py-2.5 text-xs bg-[#21201D] border border-[#3C3A36] text-[#BABABA] inline-flex items-center gap-2.5">
+                      <span className="inline-flex items-center gap-1" aria-hidden="true">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#81B64C] animate-bounce motion-reduce:animate-none" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#81B64C] animate-bounce [animation-delay:120ms] motion-reduce:animate-none" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#81B64C] animate-bounce [animation-delay:240ms] motion-reduce:animate-none" />
+                      </span>
                       <span>{dict.coachThinking}</span>
                     </div>
                   </div>
@@ -1756,12 +2170,12 @@ export function CoachReviewStudio({
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
                   placeholder={dict.coachChatPlaceholder}
-                  className="flex-1 bg-[#302E2B] border border-[#3C3A36] focus:border-[#81B64C] outline-none rounded px-3 py-2 text-xs text-white placeholder:text-[#787672]"
+                  className="flex-1 min-h-[44px] bg-[#302E2B] border border-[#3C3A36] focus:border-[#81B64C] outline-none rounded-md px-3.5 py-2 text-xs text-white placeholder:text-[#888580]"
                 />
                 <button
                   type="submit"
                   disabled={!chatInput.trim() || isCoachThinking}
-                  className="px-3 py-2 rounded bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-40 text-white"
+                  className="min-h-[44px] min-w-[44px] px-3.5 py-2 rounded-md bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-40 text-[#142009] inline-flex items-center justify-center transition-colors"
                   aria-label={dict.coachSendAria}
                 >
                   <Send className="w-4 h-4" />
@@ -1776,40 +2190,45 @@ export function CoachReviewStudio({
               {/* Decisive Moments Strip */}
               {analysis.decisiveMoments.length > 0 && (
                 <div className="p-3 bg-[#21201D] border-b border-[#3C3A36] space-y-2">
-                  <h3 className="text-[11px] font-extrabold uppercase tracking-wider text-[#9E9D9A]">
+                  <h3 className="text-[11px] font-extrabold tracking-wide text-[#A8A6A3]">
                     {dict.coachDecisiveMoments} ({analysis.decisiveMoments.length})
                   </h3>
                   <div className="space-y-1.5">
                     {analysis.decisiveMoments.map((m) => {
-                      const meta = classMeta[m.classification];
+                      const meta = getQualityMeta(m.classification, lang);
                       return (
                         <button
                           key={m.ply}
                           type="button"
                           onClick={() => jumpToPly(m.ply, 'after_move')}
-                          className={`w-full text-left px-2.5 py-2 rounded border transition-colors flex items-start justify-between gap-2 ${
+                          className={`w-full text-left px-2.5 py-2 rounded border transition-colors flex items-start justify-between gap-2.5 ${
                             focusedPly === m.ply
                               ? 'bg-[#34312C] border-[#81B64C]/60'
                               : 'bg-[#262421] border-[#3C3A36] hover:bg-[#2F2C28]'
                           }`}
                         >
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-white">
-                              <span className="font-mono-tabular mr-1.5">
-                                {m.moveNumber}
-                                {m.color === 'w' ? '.' : '...'} {m.san}
-                              </span>
-                              <span className={meta.colorClass}>{meta.label}</span>
-                            </p>
-                            <p className="text-[11px] text-[#9E9D9A] line-clamp-2 mt-0.5">
-                              {m.tacticalNote}
-                            </p>
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <div className="mt-0.5 shrink-0">
+                              <MoveQualityBadge quality={m.classification} size="md" lang={lang} />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-white">
+                                <span className="font-mono-tabular tabular-nums mr-1.5">
+                                  {m.moveNumber}
+                                  {m.color === 'w' ? '.' : '...'} {m.san}
+                                </span>
+                                <span className={meta.textClass}>{meta.title}</span>
+                              </p>
+                              <p className="text-[11px] text-[#A8A6A3] line-clamp-2 mt-0.5">
+                                {m.tacticalNote}
+                              </p>
+                            </div>
                           </div>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold text-white shrink-0 ${meta.badgeBg}`}
-                          >
-                            {meta.symbol}
-                          </span>
+                          {m.cpLoss > 0 && (
+                            <span className="text-[11px] font-mono-tabular tabular-nums text-[#9E9D9A] shrink-0">
+                              -{(m.cpLoss / 100).toFixed(1)}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -1818,11 +2237,11 @@ export function CoachReviewStudio({
               )}
 
               {/* Dual-Player Full Move List */}
-              <div className="divide-y divide-[#2F2D29] font-mono-tabular text-xs">
+              <div className="divide-y divide-[#2F2D29] font-mono-tabular tabular-nums text-xs">
                 {movePairs.map((pair, rIdx) => (
                   <div
                     key={pair.moveNumber}
-                    className={`grid grid-cols-12 items-center px-3 py-1.5 ${
+                    className={`grid grid-cols-12 items-center px-3 py-1 ${
                       rIdx % 2 === 0 ? 'bg-[#262421]' : 'bg-[#2A2825]'
                     }`}
                   >
@@ -1831,40 +2250,28 @@ export function CoachReviewStudio({
                       <button
                         type="button"
                         onClick={() => jumpToPly(pair.white!.ply, 'after_move')}
-                        className={`col-span-5 text-left px-2 py-1 rounded flex items-center justify-between gap-1 ${
+                        className={`col-span-5 text-left px-2 py-1.5 rounded flex items-center justify-between gap-1.5 ${
                           focusedPly === pair.white.ply
                             ? 'bg-[#48453F] text-white font-bold'
                             : 'text-[#DAD9D7] hover:bg-[#383530]'
                         }`}
                       >
                         <span className="truncate">{pair.white.san}</span>
-                        <span
-                          className={`text-[10px] font-extrabold ${
-                            classMeta[pair.white.classification].colorClass
-                          }`}
-                        >
-                          {classMeta[pair.white.classification].symbol}
-                        </span>
+                        <MoveQualityBadge quality={pair.white.classification} size="sm" lang={lang} />
                       </button>
                     )}
                     {pair.black && (
                       <button
                         type="button"
                         onClick={() => jumpToPly(pair.black!.ply, 'after_move')}
-                        className={`col-span-5 text-left px-2 py-1 rounded flex items-center justify-between gap-1 ${
+                        className={`col-span-5 text-left px-2 py-1.5 rounded flex items-center justify-between gap-1.5 ${
                           focusedPly === pair.black.ply
                             ? 'bg-[#48453F] text-white font-bold'
                             : 'text-[#DAD9D7] hover:bg-[#383530]'
                         }`}
                       >
                         <span className="truncate">{pair.black.san}</span>
-                        <span
-                          className={`text-[10px] font-extrabold ${
-                            classMeta[pair.black.classification].colorClass
-                          }`}
-                        >
-                          {classMeta[pair.black.classification].symbol}
-                        </span>
+                        <MoveQualityBadge quality={pair.black.classification} size="sm" lang={lang} />
                       </button>
                     )}
                   </div>
@@ -1875,14 +2282,14 @@ export function CoachReviewStudio({
 
           {/* TAB 3: DUAL ACCURACY & PHASE SUMMARY */}
           {rightTab === 'summary' && (
-            <div className="flex-1 overflow-y-auto p-4 space-y-5">
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
               {/* Dual Accuracy Comparison */}
               <div className="grid grid-cols-2 gap-3">
                 <div className="bg-[#21201D] border border-[#81B64C]/50 rounded p-3.5 text-center">
                   <p className="text-[11px] font-bold text-[#9E9D9A] truncate">
                     {dict.youTag} ({analysis.playerColor === 'w' ? analysis.whiteUsername : analysis.blackUsername})
                   </p>
-                  <p className="text-2xl font-extrabold text-[#81B64C] font-mono-tabular mt-1">
+                  <p className="text-2xl font-extrabold text-[#81B64C] font-mono-tabular tabular-nums mt-1">
                     {mySideStats.accuracyPct}%
                   </p>
                 </div>
@@ -1890,7 +2297,7 @@ export function CoachReviewStudio({
                   <p className="text-[11px] font-bold text-[#9E9D9A] truncate">
                     {analysis.playerColor === 'w' ? analysis.blackUsername : analysis.whiteUsername}
                   </p>
-                  <p className="text-2xl font-extrabold text-[#F3F3F2] font-mono-tabular mt-1">
+                  <p className="text-2xl font-extrabold text-[#F3F3F2] font-mono-tabular tabular-nums mt-1">
                     {oppSideStats.accuracyPct}%
                   </p>
                 </div>
@@ -1898,7 +2305,7 @@ export function CoachReviewStudio({
 
               {/* Phase Breakdown */}
               <div className="bg-[#21201D] border border-[#3C3A36] rounded p-3.5 space-y-2.5">
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#BABABA]">
+                <h3 className="text-xs font-extrabold tracking-wide text-[#BABABA]">
                   {dict.coachPhaseAccuracyTitle}
                 </h3>
                 {(
@@ -1911,7 +2318,7 @@ export function CoachReviewStudio({
                   <div key={label} className="space-y-1">
                     <div className="flex justify-between text-xs">
                       <span className="text-[#DAD9D7] font-semibold">{label}</span>
-                      <span className="font-mono-tabular font-bold text-white">{val}%</span>
+                      <span className="font-mono-tabular tabular-nums font-bold text-white">{val}%</span>
                     </div>
                     <div className="h-1.5 bg-[#302E2B] rounded overflow-hidden">
                       <div
@@ -1930,43 +2337,27 @@ export function CoachReviewStudio({
                   <span className="text-center">{dict.colorWhite}</span>
                   <span className="text-center">{dict.colorBlack}</span>
                 </div>
-                <div className="divide-y divide-[#2E2C28] text-xs font-mono-tabular">
-                  {(
-                    [
-                      [`${dict.mqBrilliant} (!!)`, 'brilliant', analysis.whiteStats.brilliant, analysis.blackStats.brilliant],
-                      [`${dict.mqGreat} (!)`, 'great', analysis.whiteStats.great, analysis.blackStats.great],
-                      [`${dict.mqGood} (✓)`, 'good', analysis.whiteStats.good, analysis.blackStats.good],
-                      [`${dict.mqBook} (B)`, 'book', analysis.whiteStats.book, analysis.blackStats.book],
-                      [`${dict.mqInaccuracy} (?!)`, 'inaccuracy', analysis.whiteStats.inaccuracy, analysis.blackStats.inaccuracy],
-                      [`${dict.mqMistake} (?)`, 'mistake', analysis.whiteStats.mistake, analysis.blackStats.mistake],
-                      [`${dict.mqBlunder} (??)`, 'blunder', analysis.whiteStats.blunder, analysis.blackStats.blunder],
-                      ...(analysis.whiteStats.missedWin > 0 || analysis.blackStats.missedWin > 0
-                        ? ([
-                            [
-                              `${dict.mqMissedWin} (✕)`,
-                              'missed_win',
-                              analysis.whiteStats.missedWin,
-                              analysis.blackStats.missedWin,
-                            ],
-                          ] as Array<[string, CoachMoveClass, number, number]>)
-                        : []),
-                    ] as Array<[string, CoachMoveClass, number, number]>
-                  ).map(([label, cls, wVal, bVal]) => (
-                    <div key={label} className="grid grid-cols-3 px-3.5 py-2 items-center">
-                      <span className={`font-sans font-semibold ${classMeta[cls].colorClass}`}>
-                        {label}
-                      </span>
-                      <span className="text-center font-bold text-white">{wVal}</span>
-                      <span className="text-center font-bold text-white">{bVal}</span>
-                    </div>
-                  ))}
+                <div className="divide-y divide-[#2E2C28] text-xs font-mono-tabular tabular-nums">
+                  {summaryRows.map(({ cls, wVal, bVal }) => {
+                    const meta = getQualityMeta(cls, lang);
+                    return (
+                      <div key={cls} className="grid grid-cols-3 px-3.5 py-2 items-center">
+                        <span className={`font-sans font-semibold inline-flex items-center gap-2 ${meta.textClass}`}>
+                          <MoveQualityBadge quality={cls} size="sm" lang={lang} />
+                          <span>{meta.title}</span>
+                        </span>
+                        <span className="text-center font-bold text-white">{wVal}</span>
+                        <span className="text-center font-bold text-white">{bVal}</span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
               <button
                 type="button"
                 onClick={onRequestOpenStats}
-                className="w-full py-2.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-white inline-flex items-center justify-center gap-2"
+                className="w-full py-2.5 min-h-[42px] rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-white inline-flex items-center justify-center gap-2"
               >
                 <TrendingUp className="w-4 h-4 text-[#81B64C]" />
                 <span>{dict.coachOpenFullStatsBtn}</span>

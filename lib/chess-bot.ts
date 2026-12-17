@@ -16,6 +16,13 @@ import {
   getLocalizedBotQualityReaction,
   type BotMoveEvent,
 } from './bot-dialogue';
+import {
+  evaluatePositionWithStockfish,
+  STOCKFISH_PRESETS,
+  stockfishEvalToEnginePv,
+  type StockfishDepthPreset,
+  type StockfishPositionEval,
+} from './stockfish-engine';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -413,7 +420,10 @@ export type UnifiedMoveClass =
   | 'book'
   | 'brilliant'
   | 'great'
+  | 'best'
+  | 'excellent'
   | 'good'
+  | 'forced'
   | 'inaccuracy'
   | 'mistake'
   | 'blunder'
@@ -433,6 +443,9 @@ export interface UnifiedClassifyInput {
   lastMove?: { to: string; captured?: string };
   beforeEval: EnginePvResult | null;
   afterEval: EnginePvResult | null;
+  secondBestEval?: EnginePvResult | null;
+  deepSacAfterEval?: EnginePvResult | null;
+  deepSacSecondEval?: EnginePvResult | null;
   isTerminalMate: boolean;
   isTerminalDraw: boolean;
   getSecondBestEval?: () => EnginePvResult | null;
@@ -456,6 +469,20 @@ function expectedWinPct(cp: number): number {
   return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
 }
 
+function matchesEngineMove(
+  ev: EnginePvResult | null | undefined,
+  from: string,
+  to: string,
+  targetPromo: 'q' | 'r' | 'b' | 'n'
+): boolean {
+  if (!ev || !ev.bestFrom || !ev.bestTo) return false;
+  return (
+    ev.bestFrom === from &&
+    ev.bestTo === to &&
+    (!ev.bestPromo || ev.bestPromo === targetPromo)
+  );
+}
+
 export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassifyOutput {
   const {
     fenBefore,
@@ -471,6 +498,9 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     lastMove,
     beforeEval,
     afterEval,
+    secondBestEval,
+    deepSacAfterEval,
+    deepSacSecondEval,
     isTerminalMate,
     isTerminalDraw,
     getSecondBestEval,
@@ -494,10 +524,7 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
   const bestPromo = beforeEval?.bestPromo;
 
   const targetPromo = promotion || 'q';
-  const playedWasBest =
-    bestFrom === from &&
-    bestTo === to &&
-    (!bestPromo || bestPromo === targetPromo);
+  const playedWasBest = matchesEngineMove(beforeEval, from, to, targetPromo);
 
   const cpLoss =
     isTerminalMate || playedWasBest
@@ -505,8 +532,10 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
       : Math.max(0, Math.round(evalBeforeMoverCp - evalAfterMoverCp));
 
   const evalSwingCp = Math.abs(evalAfterWhiteCp - evalBeforeWhiteCp);
-  const mateBeforeForMover = beforeEval?.mateIn ? beforeEval.mateIn * moverSign : undefined;
-  const mateAfterForMover = afterEval?.mateIn ? afterEval.mateIn * moverSign : undefined;
+  const mateBeforeForMover =
+    beforeEval?.mateIn !== undefined ? beforeEval.mateIn * moverSign : undefined;
+  const mateAfterForMover =
+    afterEval?.mateIn !== undefined ? afterEval.mateIn * moverSign : undefined;
 
   const wpBefore =
     mateBeforeForMover !== undefined
@@ -538,19 +567,42 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     mateAfter: afterEval?.mateIn,
   });
 
-  if (isTerminalMate) {
-    return makeResult('great', 0);
-  }
+  const resolveAlternativeEval = (): EnginePvResult | null => {
+    if (!playedWasBest && beforeEval && !matchesEngineMove(beforeEval, from, to, targetPromo)) {
+      return beforeEval;
+    }
+    if (secondBestEval && !matchesEngineMove(secondBestEval, from, to, targetPromo)) {
+      return secondBestEval;
+    }
+    if (getSecondBestEval) {
+      const lazy = getSecondBestEval();
+      if (lazy && !matchesEngineMove(lazy, from, to, targetPromo)) {
+        return lazy;
+      }
+    }
+    return null;
+  };
 
   if (typeof legalMovesCount === 'number' && legalMovesCount <= 1) {
-    return makeResult('good', 0);
+    return makeResult('forced', 0);
   }
 
-  // Opening Book (B): check genuine ECO theory BEFORE inaccuracy/mistake thresholds
+  if (isTerminalMate) {
+    const alt = resolveAlternativeEval();
+    const altMate = alt?.mateIn !== undefined ? alt.mateIn * moverSign : undefined;
+    const isUniqueMate =
+      typeof legalMovesCount === 'number' &&
+      legalMovesCount >= 3 &&
+      alt !== null &&
+      (altMate === undefined || altMate <= 0);
+    return makeResult(isUniqueMate ? 'great' : 'best', 0);
+  }
+
+  // Opening Book: check genuine ECO theory BEFORE inaccuracy/mistake thresholds
   const isTheoryBook = !isTerminalDraw && isBookPositionMove(fenBefore, san);
   if (
     isTheoryBook &&
-    cpLoss <= 140 &&
+    cpLoss <= 95 &&
     (mateAfterForMover === undefined || mateAfterForMover >= 0)
   ) {
     return makeResult('book', 0);
@@ -560,52 +612,59 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     !isTerminalDraw &&
     plyIndex >= 6 &&
     (typeof legalMovesCount !== 'number' || legalMovesCount >= 3) &&
-    cpLoss <= 380 &&
+    cpLoss <= 220 &&
     detectGenuineSacrifice(fenBefore, from, to, promotion);
 
   if (
     plyIndex < 8 &&
     !isGenuineSac &&
-    cpLoss <= 45 &&
-    wpLoss <= 5 &&
+    cpLoss <= 40 &&
+    wpLoss <= 4.5 &&
     Math.abs(evalBeforeWhiteCp) < 160 &&
     (mateAfterForMover === undefined || mateAfterForMover >= 0)
   ) {
     return makeResult('book', 0);
   }
 
-  // Brilliant (!!): verify genuine SEE sacrifices with deeper search BEFORE shallow cpLoss rejects them
+  // Brilliant (!!): verify genuine material sacrifices with deep Stockfish / search proof
   if (isGenuineSac) {
-    const deepAfter = searchPositionWithPv(
-      fenAfter,
-      {
-        maxDepth: 5,
-        budgetMs: 480,
-        quiescencePlies: 5,
-        deterministic: true,
-        maxNodes: 200000,
-      },
-      1
-    );
-    const deepSecond = searchPositionWithPv(
-      fenBefore,
-      {
-        maxDepth: 5,
-        budgetMs: 480,
-        quiescencePlies: 5,
-        deterministic: true,
-        maxNodes: 200000,
-        excludeMove: { from, to, promo: targetPromo },
-      },
-      1
-    );
+    const deepAfter =
+      deepSacAfterEval ??
+      ((afterEval?.reachedDepth ?? 0) >= 8
+        ? afterEval
+        : searchPositionWithPv(
+            fenAfter,
+            {
+              maxDepth: 5,
+              budgetMs: 480,
+              quiescencePlies: 5,
+              deterministic: true,
+              maxNodes: 200000,
+            },
+            1
+          ));
+    const deepSecond =
+      deepSacSecondEval ??
+      resolveAlternativeEval() ??
+      searchPositionWithPv(
+        fenBefore,
+        {
+          maxDepth: 5,
+          budgetMs: 480,
+          quiescencePlies: 5,
+          deterministic: true,
+          maxNodes: 200000,
+          excludeMove: { from, to, promo: targetPromo },
+        },
+        1
+      );
 
     if (deepAfter && deepSecond) {
       const vPlayed = deepAfter.scoreCpWhite * moverSign;
       const vSecond = deepSecond.scoreCpWhite * moverSign;
-      const vMateForMover = deepAfter.mateIn ? deepAfter.mateIn * moverSign : undefined;
-      const vSecondMate = deepSecond.mateIn ? deepSecond.mateIn * moverSign : undefined;
-      const vCpLoss = Math.max(0, Math.round(vSecond - vPlayed));
+      const vMateForMover = deepAfter.mateIn !== undefined ? deepAfter.mateIn * moverSign : undefined;
+      const vSecondMate = deepSecond.mateIn !== undefined ? deepSecond.mateIn * moverSign : undefined;
+      const vCpLoss = playedWasBest ? 0 : Math.max(0, Math.round(vSecond - vPlayed));
       const vGap = vPlayed - vSecond;
       const wpSecondDeep =
         vSecondMate !== undefined ? (vSecondMate > 0 ? 100 : 0) : expectedWinPct(vSecond);
@@ -615,15 +674,16 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
             ? 100
             : 0
           : expectedWinPct(vPlayed);
-      const wpDeepLoss = Math.max(0, wpSecondDeep - wpPlayedDeep);
+      const wpDeepLoss = playedWasBest ? 0 : Math.max(0, wpSecondDeep - wpPlayedDeep);
 
       const deepAlreadyLost =
         (vSecondMate !== undefined && vSecondMate < 0) ||
-        (vSecond <= -500 && wpSecondDeep <= 12);
+        (vSecond <= -550 && wpSecondDeep <= 10);
       const deepStillCrushing =
-        (vMateForMover !== undefined && vMateForMover > 0) || vPlayed >= 350;
+        (vMateForMover !== undefined && vMateForMover > 0) || vPlayed >= 420;
 
       if (
+        !playedWasBest &&
         !deepAlreadyLost &&
         !deepStillCrushing &&
         ((vMateForMover !== undefined &&
@@ -640,39 +700,43 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
         return makeResult('blunder', Math.max(cpLoss, vCpLoss));
       }
 
+      // Context-aware Brilliant check: must be sound (top or near-top choice) AND have real tactical/saving point
+      const isSoundChoice = playedWasBest || (vCpLoss <= 30 && wpDeepLoss <= 3.5);
       const isMatingSacrifice =
         vMateForMover !== undefined &&
         vMateForMover > 0 &&
-        vSecond < 550 &&
+        vSecond < 600 &&
         (vSecondMate === undefined || vSecondMate <= 0);
       const isDecisiveOrStrongSacrifice =
+        isSoundChoice &&
         (vMateForMover === undefined || vMateForMover > 0) &&
-        vPlayed >= 40 &&
-        vSecond < 420 &&
-        vGap >= 30;
+        vPlayed >= 55 &&
+        vSecond < 500 &&
+        (vGap >= 35 || playedWasBest);
       const isSavingSacrifice =
+        isSoundChoice &&
         (vMateForMover === undefined || vMateForMover > 0) &&
-        vSecond <= -180 &&
-        vPlayed >= -20 &&
-        vGap >= 160;
+        vSecond <= -140 &&
+        vPlayed >= -35 &&
+        vGap >= 110;
 
       if (isMatingSacrifice || isDecisiveOrStrongSacrifice || isSavingSacrifice) {
         return makeResult('brilliant', 0);
       }
 
-      if (!playedWasBest && ((vCpLoss >= 110 && wpDeepLoss >= 10) || vCpLoss >= 180)) {
+      if (!playedWasBest && ((vCpLoss >= 115 && wpDeepLoss >= 10) || vCpLoss >= 190)) {
         return makeResult('mistake', Math.max(cpLoss, vCpLoss));
       }
-      if (!playedWasBest && ((vCpLoss >= 50 && wpDeepLoss >= 5) || vCpLoss >= 85)) {
+      if (!playedWasBest && ((vCpLoss >= 55 && wpDeepLoss >= 5) || vCpLoss >= 90)) {
         return makeResult('inaccuracy', Math.max(cpLoss, vCpLoss));
       }
     }
   }
 
-  // Blunder (??): confirm severe errors, missed/allowed mates, and major material losses at matched deeper depth
+  // Blunder (??): severe errors, missed/allowed mates, and major win-probability collapses
   const alreadyCompletelyLostShallow =
     (mateBeforeForMover !== undefined && mateBeforeForMover < 0) ||
-    (evalBeforeMoverCp <= -500 && wpBefore <= 12);
+    (evalBeforeMoverCp <= -550 && wpBefore <= 10);
 
   const shallowAllowsMate =
     mateAfterForMover !== undefined &&
@@ -683,20 +747,27 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     mateBeforeForMover !== undefined &&
     mateBeforeForMover > 0 &&
     (mateAfterForMover === undefined || mateAfterForMover <= 0) &&
-    evalAfterMoverCp < 250;
+    evalAfterMoverCp < 220;
 
   const shallowSevereDrop =
-    (cpLoss >= 190 && wpLoss >= 17) ||
-    (cpLoss >= 300 && wpLoss >= 12) ||
-    ((afterEval?.reachedDepth ?? 3) < 3 && cpLoss >= 110);
+    (cpLoss >= 210 && wpLoss >= 18) ||
+    (cpLoss >= 320 && wpLoss >= 14) ||
+    wpLoss >= 26 ||
+    ((afterEval?.reachedDepth ?? 3) < 3 && cpLoss >= 120);
 
   if (
     !playedWasBest &&
     !alreadyCompletelyLostShallow &&
     (shallowAllowsMate || shallowBlewMate || shallowSevereDrop)
   ) {
-    const deepBefore =
-      (beforeEval?.reachedDepth ?? 0) >= 5
+    // If already evaluated at strong Stockfish depth (>= 8), trust matched Stockfish evaluation directly
+    const hasMatchedDeepEval =
+      (beforeEval?.reachedDepth ?? 0) >= 8 &&
+      (isTerminalDraw || (afterEval?.reachedDepth ?? 0) >= 8);
+
+    const deepBefore = hasMatchedDeepEval
+      ? beforeEval
+      : (beforeEval?.reachedDepth ?? 0) >= 5
         ? beforeEval
         : searchPositionWithPv(
             fenBefore,
@@ -709,7 +780,7 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
             },
             1
           );
-    const deepAfter = isTerminalDraw
+    const deepAfter = hasMatchedDeepEval || isTerminalDraw
       ? afterEval
       : searchPositionWithPv(
           fenAfter,
@@ -727,17 +798,15 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     const refAfter = deepAfter ?? afterEval;
 
     if (refBefore && refAfter) {
-      const dBestMatchesPlayed =
-        refBefore.bestFrom === from &&
-        refBefore.bestTo === to &&
-        (!refBefore.bestPromo || refBefore.bestPromo === targetPromo);
+      const dBestMatchesPlayed = matchesEngineMove(refBefore, from, to, targetPromo);
 
       const dBeforeCp = refBefore.scoreCpWhite * moverSign;
       const dAfterCp = isTerminalDraw ? 0 : refAfter.scoreCpWhite * moverSign;
-      const dMateBefore = refBefore.mateIn ? refBefore.mateIn * moverSign : undefined;
+      const dMateBefore =
+        refBefore.mateIn !== undefined ? refBefore.mateIn * moverSign : undefined;
       const dMateAfter = isTerminalDraw
         ? undefined
-        : refAfter.mateIn
+        : refAfter.mateIn !== undefined
           ? refAfter.mateIn * moverSign
           : undefined;
 
@@ -760,11 +829,11 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
 
       const deepAlreadyLost =
         (dMateBefore !== undefined && dMateBefore < 0) ||
-        (dBeforeCp <= -500 && cWpBefore <= 12);
+        (dBeforeCp <= -550 && cWpBefore <= 10);
 
       const deepStillWinning =
         (dMateAfter !== undefined && dMateAfter > 0) ||
-        (dAfterCp >= 350 &&
+        (dAfterCp >= 400 &&
           !(dMateBefore !== undefined && dMateBefore > 0 && dAfterCp < 150));
 
       if (
@@ -780,31 +849,43 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
             (dMateAfter === undefined || dMateAfter <= 0) &&
             dAfterCp < 150) ||
           (cCpLoss >= 220 && cWpLoss >= 20) ||
-          (cCpLoss >= 320 && cWpLoss >= 17 && dAfterCp < 220))
+          (cCpLoss >= 320 && cWpLoss >= 16 && dAfterCp < 240) ||
+          cWpLoss >= 26)
       ) {
         return makeResult('blunder', Math.max(cpLoss, cCpLoss));
       }
     }
   }
 
-  if (
-    !playedWasBest &&
-    mateBeforeForMover !== undefined &&
-    mateBeforeForMover > 0 &&
-    (mateAfterForMover === undefined || mateAfterForMover <= 0)
-  ) {
-    return makeResult(evalAfterMoverCp < 350 ? 'missed_win' : 'mistake');
+  // Missed Win (✕): blew a forced mate or clear winning advantage into non-winning/equal territory
+  if (!playedWasBest) {
+    const missedMate =
+      mateBeforeForMover !== undefined &&
+      mateBeforeForMover > 0 &&
+      (mateAfterForMover === undefined || mateAfterForMover <= 0);
+    const missedWinningEdge =
+      (evalBeforeMoverCp >= 300 || wpBefore >= 80) &&
+      evalAfterMoverCp <= 125 &&
+      evalAfterMoverCp >= -80 &&
+      wpLoss >= 17;
+
+    if (missedMate) {
+      return makeResult(evalAfterMoverCp < 380 ? 'missed_win' : 'mistake');
+    }
+    if (missedWinningEdge) {
+      return makeResult('missed_win');
+    }
   }
 
-  if ((cpLoss >= 110 && wpLoss >= 10) || cpLoss >= 180) {
+  if ((cpLoss >= 115 && wpLoss >= 10) || cpLoss >= 190) {
     return makeResult('mistake');
   }
 
-  if ((cpLoss >= 50 && wpLoss >= 5) || cpLoss >= 85) {
+  if ((cpLoss >= 52 && wpLoss >= 5) || cpLoss >= 90) {
     return makeResult('inaccuracy');
   }
 
-  // Great (!): strictly best/near-best move that is NOT an obvious recapture/free capture and beats alternatives clearly
+  // Great (!): strictly best/near-best move that is NOT an obvious recapture/free capture and beats 2nd-best clearly
   const isCapture = Boolean(captured);
   const givesCheck = san.includes('+') || san.includes('#');
   const isImmediateRecapture = Boolean(
@@ -837,16 +918,16 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
     !isImmediateRecapture &&
     !isObviousFreeCapture
   ) {
-    const secondRes = getSecondBestEval
-      ? getSecondBestEval()
-      : searchPositionWithPv(
-          fenBefore,
-          {
-            ...UNIFIED_EVAL_CONFIG,
-            excludeMove: { from, to, promo: targetPromo },
-          },
-          1
-        );
+    const secondRes =
+      resolveAlternativeEval() ??
+      searchPositionWithPv(
+        fenBefore,
+        {
+          ...UNIFIED_EVAL_CONFIG,
+          excludeMove: { from, to, promo: targetPromo },
+        },
+        1
+      );
 
     if (secondRes) {
       const secondMoverCp = secondRes.scoreCpWhite * moverSign;
@@ -858,11 +939,25 @@ export function classifyMoveUnified(input: UnifiedClassifyInput): UnifiedClassif
       const findsOnlyMate =
         mateAfterForMover !== undefined &&
         mateAfterForMover > 0 &&
-        (!secondRes.mateIn || secondRes.mateIn * moverSign <= 0);
-      if (findsOnlyMate || (gap >= 120 && wpGap >= 12 && secondMoverCp < 650)) {
+        (secondRes.mateIn === undefined || secondRes.mateIn * moverSign <= 0);
+      const onlySavingMove =
+        secondMoverCp <= -150 && conservativePlayedCp >= -45 && gap >= 110;
+      if (
+        findsOnlyMate ||
+        onlySavingMove ||
+        (gap >= 120 && wpGap >= 12 && secondMoverCp < 650)
+      ) {
         return makeResult('great');
       }
     }
+  }
+
+  if (playedWasBest || cpLoss <= 4) {
+    return makeResult('best', cpLoss <= 4 ? 0 : cpLoss);
+  }
+
+  if (cpLoss <= 24 && wpLoss <= 2.5) {
+    return makeResult('excellent');
   }
 
   return makeResult('good');
@@ -944,16 +1039,208 @@ export function evaluatePlayedMove(
       isTerminalDraw,
     });
 
-    const quality: MoveQuality =
-      res.classification === 'inaccuracy'
-        ? 'neutral'
-        : res.classification === 'missed_win'
-          ? 'mistake'
-          : res.classification;
+    const quality = unifiedClassToMoveQuality(res.classification);
 
     return { quality, cpLoss: res.cpLoss };
   } catch {
     return { quality: 'good', cpLoss: 0 };
+  }
+}
+
+export function unifiedClassToMoveQuality(classification: UnifiedMoveClass): MoveQuality {
+  if (classification === 'inaccuracy') return 'neutral';
+  if (classification === 'missed_win') return 'mistake';
+  if (
+    classification === 'best' ||
+    classification === 'excellent' ||
+    classification === 'forced'
+  ) {
+    return 'good';
+  }
+  return classification;
+}
+
+const LIVE_SF_CACHE_MAX = 256;
+const liveStockfishEvalCache = new Map<string, StockfishPositionEval>();
+
+async function getCachedLiveStockfishEval(
+  fen: string,
+  depth: number,
+  movetimeMs: number,
+  multiPv: number,
+  signal?: AbortSignal
+): Promise<StockfishPositionEval | null> {
+  const cacheKey = `${depth}:${multiPv}:${fen}`;
+  const hit = liveStockfishEvalCache.get(cacheKey);
+  if (hit) {
+    return hit;
+  }
+  const res = await evaluatePositionWithStockfish(fen, {
+    depth,
+    movetimeMs,
+    multiPv,
+    signal,
+  });
+  if (res && res.engineSource === 'stockfish') {
+    if (liveStockfishEvalCache.size >= LIVE_SF_CACHE_MAX) {
+      const oldestKey = liveStockfishEvalCache.keys().next().value;
+      if (oldestKey) {
+        liveStockfishEvalCache.delete(oldestKey);
+      }
+    }
+    liveStockfishEvalCache.set(cacheKey, res);
+  }
+  return res;
+}
+
+/**
+ * Evaluates a live Dummy/Bot move using the exact same Stockfish 19 + deep sacrifice verification +
+ * classifyMoveUnified pipeline used by Coach AI post-game review (analyzeFullGameWithEngine).
+ */
+export async function evaluatePlayedMoveWithStockfish(
+  fenBefore: string,
+  from: string,
+  to: string,
+  promotion?: 'q' | 'r' | 'b' | 'n',
+  lastMove?: { to: string; captured?: string },
+  plyIndex = 8,
+  options: { depthPreset?: StockfishDepthPreset; signal?: AbortSignal } = {}
+): Promise<{ quality: MoveQuality; cpLoss: number; classification: UnifiedMoveClass }> {
+  try {
+    const chess = new Chess(fenBefore);
+    const legalMoves = chess.moves({ verbose: true });
+    if (legalMoves.length === 0 || legalMoves.length === 1) {
+      return { quality: 'good', cpLoss: 0, classification: 'forced' };
+    }
+
+    const targetPromo = promotion || 'q';
+    const playedMoveObj = legalMoves.find(
+      (m) => m.from === from && m.to === to && (!m.promotion || m.promotion === targetPromo)
+    );
+    if (!playedMoveObj) {
+      return { quality: 'good', cpLoss: 0, classification: 'good' };
+    }
+
+    const movingColor = chess.turn();
+    chess.move(playedMoveObj);
+    const fenAfter = chess.fen();
+    const isTerminalMate = chess.isCheckmate();
+    const isTerminalDraw = chess.isDraw();
+
+    const preset = STOCKFISH_PRESETS[options.depthPreset || 'balanced'];
+    const signal = options.signal;
+
+    const sfBefore = await getCachedLiveStockfishEval(
+      fenBefore,
+      preset.depth,
+      preset.movetimeMs,
+      2,
+      signal
+    );
+    if (!sfBefore) {
+      const syncFallback = evaluatePlayedMove(fenBefore, from, to, promotion, lastMove, plyIndex);
+      const cls: UnifiedMoveClass =
+        syncFallback.quality === 'neutral' ? 'inaccuracy' : syncFallback.quality;
+      return { ...syncFallback, classification: cls };
+    }
+
+    const beforeEval = stockfishEvalToEnginePv(sfBefore, 0);
+    const secondBestEval = stockfishEvalToEnginePv(sfBefore, 1);
+    const playedWasBest = Boolean(
+      beforeEval &&
+        beforeEval.bestFrom === from &&
+        beforeEval.bestTo === to &&
+        (!beforeEval.bestPromo || beforeEval.bestPromo === targetPromo)
+    );
+
+    const sfAfter =
+      isTerminalMate || isTerminalDraw
+        ? null
+        : await getCachedLiveStockfishEval(fenAfter, preset.depth, preset.movetimeMs, 2, signal);
+
+    const afterEval: EnginePvResult | null = isTerminalMate
+      ? {
+          scoreCpWhite: movingColor === 'w' ? 30000 : -30000,
+          mateIn: 0,
+          bestFrom: from,
+          bestTo: to,
+          pv: [],
+          reachedDepth: preset.depth,
+        }
+      : isTerminalDraw
+        ? {
+            scoreCpWhite: 0,
+            bestFrom: from,
+            bestTo: to,
+            pv: [],
+            reachedDepth: preset.depth,
+          }
+        : stockfishEvalToEnginePv(sfAfter, 0) ?? (playedWasBest ? beforeEval : null);
+
+    let deepSacAfterEval: EnginePvResult | null = null;
+    let deepSacSecondEval: EnginePvResult | null = null;
+
+    if (
+      !isTerminalMate &&
+      !isTerminalDraw &&
+      plyIndex >= 6 &&
+      legalMoves.length >= 3 &&
+      detectGenuineSacrifice(fenBefore, from, to, promotion)
+    ) {
+      const sfDeepAfter = await getCachedLiveStockfishEval(
+        fenAfter,
+        preset.deepVerifyDepth,
+        preset.deepVerifyMs,
+        1,
+        signal
+      );
+      deepSacAfterEval = stockfishEvalToEnginePv(sfDeepAfter, 0);
+
+      if (!playedWasBest && beforeEval) {
+        deepSacSecondEval = beforeEval;
+      } else {
+        const sfDeepExclude = await evaluatePositionWithStockfish(fenBefore, {
+          depth: preset.deepVerifyDepth,
+          movetimeMs: preset.deepVerifyMs,
+          multiPv: 1,
+          excludeMove: { from, to, promo: targetPromo },
+          signal,
+        });
+        deepSacSecondEval = stockfishEvalToEnginePv(sfDeepExclude, 0) ?? secondBestEval;
+      }
+    }
+
+    const res = classifyMoveUnified({
+      fenBefore,
+      fenAfter,
+      from,
+      to,
+      promotion,
+      captured: playedMoveObj.captured,
+      san: playedMoveObj.san,
+      color: movingColor,
+      plyIndex,
+      legalMovesCount: legalMoves.length,
+      lastMove,
+      beforeEval,
+      afterEval,
+      secondBestEval,
+      deepSacAfterEval,
+      deepSacSecondEval,
+      isTerminalMate,
+      isTerminalDraw,
+    });
+
+    return {
+      quality: unifiedClassToMoveQuality(res.classification),
+      cpLoss: res.cpLoss,
+      classification: res.classification,
+    };
+  } catch {
+    const syncFallback = evaluatePlayedMove(fenBefore, from, to, promotion, lastMove, plyIndex);
+    const cls: UnifiedMoveClass =
+      syncFallback.quality === 'neutral' ? 'inaccuracy' : syncFallback.quality;
+    return { ...syncFallback, classification: cls };
   }
 }
 

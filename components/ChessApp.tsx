@@ -45,7 +45,7 @@ import { countryCodeToFlag, type WorldLocaleOption } from '@/lib/world-languages
 import { soundFX } from '@/lib/sound';
 import { auth, googleProvider } from '@/lib/firebase';
 import type { BoardThemeId, PieceSetId } from '@/lib/board-themes';
-import { getBotChatReply } from '@/lib/chess-bot';
+import { evaluatePlayedMoveWithStockfish, getBotChatReply } from '@/lib/chess-bot';
 import {
   appendLocalChatMessage,
   applyLocalBotMove,
@@ -59,8 +59,10 @@ import {
   isLocalGameId,
   loadLocalGuestSolvedPuzzles,
   loadLocalOfflineReviews,
+  patchLocalMoveEvaluation,
   saveLocalGuestSolvedPuzzle,
   saveLocalOfflineReview,
+  type LocalMoveEvalContext,
 } from '@/lib/local-chess';
 import {
   assembleGameState,
@@ -210,6 +212,11 @@ export function ChessApp() {
     captured?: string;
     inCheck: boolean;
   } | null>(null);
+  const pendingLocalHumanEvalRef = useRef<{
+    gameId: string;
+    ply: number;
+    promise: Promise<void>;
+  } | null>(null);
   const timeoutClaimedIdRef = useRef<string | null>(null);
   const timeoutClaimedGameIdsRef = useRef<Set<string>>(new Set());
   const timeoutRetryAfterRef = useRef<Record<string, number>>({});
@@ -282,6 +289,43 @@ export function ChessApp() {
     };
     setLocalGamesById(localGamesByIdRef.current);
   }, []);
+
+  const scheduleLocalMoveEvaluation = useCallback(
+    (gameId: string, evalContext: LocalMoveEvalContext, updateHumanMeta: boolean): Promise<void> => {
+      return evaluatePlayedMoveWithStockfish(
+        evalContext.fenBefore,
+        evalContext.from,
+        evalContext.to,
+        evalContext.promotion,
+        evalContext.lastMove,
+        evalContext.plyIndex
+      )
+        .then((evalRes) => {
+          const cur = localGamesByIdRef.current[gameId];
+          if (cur) {
+            const patched = patchLocalMoveEvaluation(cur, evalContext, evalRes);
+            if (patched) {
+              commitLocalGameState(patched);
+            }
+          }
+          if (
+            updateHumanMeta &&
+            humanMoveMetaRef.current &&
+            humanMoveMetaRef.current.gameId === gameId &&
+            humanMoveMetaRef.current.ply === evalContext.plyIndex + 1
+          ) {
+            humanMoveMetaRef.current = {
+              ...humanMoveMetaRef.current,
+              quality: evalRes.quality,
+            };
+          }
+        })
+        .catch(() => {
+          // Non-fatal fallback: keep move playable without crashing
+        });
+    },
+    [commitLocalGameState]
+  );
 
   const openGameRoom = useCallback((gameId: string) => {
     if (!gameId) return;
@@ -1387,36 +1431,68 @@ export function ChessApp() {
           : undefined;
 
       if (isLocalBot) {
-        const res = applyLocalBotMove({
-          game: latestGame,
-          liveWhiteMs: liveTimesRef.current.w,
-          liveBlackMs: liveTimesRef.current.b,
-          humanLastMoveMeta: meta,
-          lang: activeLangRef.current,
-        });
-        if (!res.moved) {
-          if (botTurnKeyRef.current === turnKey) {
-            botTurnKeyRef.current = '';
+        void (async () => {
+          const pendingEval = pendingLocalHumanEvalRef.current;
+          if (pendingEval && pendingEval.gameId === botGameId && pendingEval.ply === botMovesLen) {
+            await Promise.race([
+              pendingEval.promise,
+              new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+            ]);
           }
-          return;
-        }
-        const nextMoves = res.nextGame.moves;
-        const lastMove = nextMoves[nextMoves.length - 1];
-        lastLocallyPlayedMoveRef.current = { gameId: botGameId, ply: nextMoves.length };
-        if (res.nextGame.status !== 'active') {
-          soundFX.playGameOver(res.nextGame.winner !== botColor);
-        } else if (res.inCheck) {
-          soundFX.playCheck(Boolean(res.captured));
-        } else if (lastMove?.san === 'O-O' || lastMove?.san === 'O-O-O') {
-          soundFX.playCastle();
-        } else if (lastMove?.promotion) {
-          soundFX.playPromote();
-        } else if (res.captured) {
-          soundFX.playCapture();
-        } else {
-          soundFX.playOpponentMove();
-        }
-        commitLocalGameState(res.nextGame);
+
+          const freshGame = localGamesByIdRef.current[botGameId] || latestGameRef.current;
+          if (
+            !freshGame ||
+            freshGame.id !== botGameId ||
+            freshGame.status !== 'active' ||
+            freshGame.moves.length !== botMovesLen
+          ) {
+            if (botTurnKeyRef.current === turnKey) {
+              botTurnKeyRef.current = '';
+            }
+            return;
+          }
+
+          const freshMeta =
+            humanMoveMetaRef.current &&
+            humanMoveMetaRef.current.gameId === botGameId &&
+            humanMoveMetaRef.current.ply === botMovesLen
+              ? humanMoveMetaRef.current
+              : undefined;
+
+          const res = applyLocalBotMove({
+            game: freshGame,
+            liveWhiteMs: liveTimesRef.current.w,
+            liveBlackMs: liveTimesRef.current.b,
+            humanLastMoveMeta: freshMeta,
+            deferEvaluation: true,
+            lang: activeLangRef.current,
+          });
+          if (!res.moved) {
+            if (botTurnKeyRef.current === turnKey) {
+              botTurnKeyRef.current = '';
+            }
+            return;
+          }
+          const nextMoves = res.nextGame.moves;
+          const lastMove = nextMoves[nextMoves.length - 1];
+          lastLocallyPlayedMoveRef.current = { gameId: botGameId, ply: nextMoves.length };
+          if (res.nextGame.status !== 'active') {
+            soundFX.playGameOver(res.nextGame.winner !== botColor);
+          } else if (res.inCheck) {
+            soundFX.playCheck(Boolean(res.captured));
+          } else if (lastMove?.san === 'O-O' || lastMove?.san === 'O-O-O') {
+            soundFX.playCastle();
+          } else if (lastMove?.promotion) {
+            soundFX.playPromote();
+          } else if (res.captured) {
+            soundFX.playCapture();
+          } else {
+            soundFX.playOpponentMove();
+          }
+          commitLocalGameState(res.nextGame);
+          void scheduleLocalMoveEvaluation(botGameId, res.evalContext, false);
+        })();
         return;
       }
 
@@ -1451,6 +1527,7 @@ export function ChessApp() {
     botMovesLen,
     botMovesSynced,
     commitLocalGameState,
+    scheduleLocalMoveEvaluation,
   ]);
 
   async function handleGoogleSignIn() {
@@ -1858,6 +1935,7 @@ export function ChessApp() {
           branchFromPly,
           liveWhiteMs,
           liveBlackMs,
+          deferEvaluation: true,
           lang: activeLangRef.current,
         });
         if (!res.ok) {
@@ -1890,6 +1968,11 @@ export function ChessApp() {
           inCheck: res.inCheck,
         };
         commitLocalGameState(res.nextGame);
+        pendingLocalHumanEvalRef.current = {
+          gameId: localGame.id,
+          ply: nextMoves.length,
+          promise: scheduleLocalMoveEvaluation(localGame.id, res.evalContext, true),
+        };
         return;
       }
 
@@ -2108,7 +2191,7 @@ export function ChessApp() {
 
       void flushMoveQueue();
     },
-    [commitLocalGameState, flushMoveQueue, showTransientGameError]
+    [commitLocalGameState, flushMoveQueue, scheduleLocalMoveEvaluation, showTransientGameError]
   );
 
   const buildSafeReviewGameSnapshot = useCallback(
