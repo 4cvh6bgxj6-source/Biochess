@@ -80,7 +80,7 @@ export function PlayerProfileView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [avatarBusy, setAvatarBusy] = useState(false);
-  const [avatarMsg, setAvatarMsg] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const [avatarMsg, setAvatarMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [editing, setEditing] = useState(false);
   const [usernameInput, setUsernameInput] = useState(profile.username);
@@ -161,9 +161,13 @@ export function PlayerProfileView({
               ? isIt
                 ? 'Immagine troppo grande. Massimo 5 MB.'
                 : 'Image too large. Maximum size is 5 MB.'
-              : isIt
-                ? 'Impossibile leggere questa immagine.'
-                : 'Could not read this image.';
+              : prepared.reason === 'too_large'
+                ? isIt
+                  ? 'Impossibile comprimere questa immagine sotto il limite di 85 KB. Prova una foto più semplice.'
+                  : 'Could not compress this image below the 85 KB limit. Please try a simpler photo.'
+                : isIt
+                  ? 'Impossibile leggere questa immagine.'
+                  : 'Could not read this image.';
         setAvatarMsg({ type: 'err', text: msg });
         return;
       }
@@ -174,21 +178,15 @@ export function PlayerProfileView({
         return;
       }
       clearPlayerAvatarCache(profile.uid);
-      if (result.mode === 'firestore_fallback' && prepared.assets.fallbackDataUrl) {
-        primePlayerAvatarCache(profile.uid, result.avatarVersion, prepared.assets.fallbackDataUrl);
-      }
+      primePlayerAvatarCache(profile.uid, result.avatarVersion, prepared.assets.dataUrl);
       onProfileUpdated?.({
-        photoUrl: result.photoUrl || undefined,
+        photoUrl: undefined,
         avatarVersion: result.avatarVersion,
       });
-      if (result.mode === 'firestore_fallback') {
-        setAvatarMsg({ type: 'warn', text: result.warning });
-      } else {
-        setAvatarMsg({
-          type: 'ok',
-          text: isIt ? 'Foto profilo aggiornata.' : 'Profile photo updated.',
-        });
-      }
+      setAvatarMsg({
+        type: 'ok',
+        text: isIt ? 'Foto profilo aggiornata.' : 'Profile photo updated.',
+      });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       setAvatarMsg({
@@ -468,11 +466,7 @@ export function PlayerProfileView({
             {avatarMsg && (
               <p
                 className={`mt-2.5 text-xs flex items-start gap-1.5 ${
-                  avatarMsg.type === 'ok'
-                    ? 'text-[#9FD668]'
-                    : avatarMsg.type === 'warn'
-                      ? 'text-[#F2CB57]'
-                      : 'text-[#F66D6A]'
+                  avatarMsg.type === 'ok' ? 'text-[#9FD668]' : 'text-[#F66D6A]'
                 }`}
               >
                 {avatarMsg.type === 'ok' ? (

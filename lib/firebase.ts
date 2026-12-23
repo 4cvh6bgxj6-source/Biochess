@@ -3,7 +3,6 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
-import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import fallbackConfig from '../firebase-applet-config.json';
 
 function envTrim(val: string | undefined): string {
@@ -52,9 +51,6 @@ export const db: Firestore =
     ? getFirestore(app, databaseId)
     : getFirestore(app);
 export const auth: Auth = getAuth(app);
-export const storage: FirebaseStorage = normalizedBucket
-  ? getStorage(app, `gs://${normalizedBucket}`)
-  : getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 

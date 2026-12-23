@@ -3,7 +3,6 @@
 import { Chess, type Square } from 'chess.js';
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -20,12 +19,6 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import {
-  deleteObject,
-  getDownloadURL,
-  ref as storageRef,
-  uploadBytes,
-} from 'firebase/storage';
 import {
   BOT_DEFINITIONS,
   TIME_CONTROLS,
@@ -59,7 +52,7 @@ import {
   isSafeAvatarUrl,
   type PreparedAvatarAssets,
 } from './avatar';
-import { db, handleFirestoreError, OperationType, storage } from './firebase';
+import { db, handleFirestoreError, OperationType } from './firebase';
 import { getUiDict, normalizeUiLang, type SupportedUiLang } from './i18n';
 import {
   CHESS_BOARD_THEMES,
@@ -4272,23 +4265,16 @@ export async function fetchUserAvatarDataUrl(uid: string): Promise<string | null
 export type UploadUserAvatarResult =
   | {
       ok: true;
-      mode: 'storage';
-      photoUrl: string;
-      avatarVersion: number;
-    }
-  | {
-      ok: true;
-      mode: 'firestore_fallback';
+      mode: 'firestore';
       photoUrl: '';
       avatarVersion: number;
-      warning: string;
-      storageCode: string;
+      width: number;
+      height: number;
     }
   | {
       ok: false;
       error: string;
-      storageCode: string;
-      firestoreCode?: string;
+      code?: string;
     };
 
 function extractFirebaseErrorCode(err: unknown): string {
@@ -4296,49 +4282,8 @@ function extractFirebaseErrorCode(err: unknown): string {
     return (err as { code: string }).code;
   }
   const msg = err instanceof Error ? err.message : String(err);
-  const match = msg.match(/\b((?:storage|firestore)\/[a-z0-9-]+|permission-denied|unauthenticated)\b/i);
+  const match = msg.match(/\b((?:firestore)\/[a-z0-9-]+|permission-denied|unauthenticated|resource-exhausted)\b/i);
   return match ? match[1].toLowerCase() : 'unknown';
-}
-
-function describeStorageError(code: string, isIt: boolean): string {
-  switch (code) {
-    case 'storage/unauthorized':
-      return isIt
-        ? 'Permesso negato su Firebase Storage (storage/unauthorized). Pubblica storage.rules nella console Firebase.'
-        : 'Permission denied on Firebase Storage (storage/unauthorized). Publish storage.rules in Firebase Console.';
-    case 'storage/bucket-not-found':
-      return isIt
-        ? 'Bucket Firebase Storage non trovato o non inizializzato (storage/bucket-not-found).'
-        : 'Firebase Storage bucket not found or not initialized (storage/bucket-not-found).';
-    case 'storage/project-not-found':
-      return isIt
-        ? 'Progetto Firebase non trovato per Storage (storage/project-not-found).'
-        : 'Firebase project not found for Storage (storage/project-not-found).';
-    case 'storage/unauthenticated':
-      return isIt
-        ? 'Sessione scaduta o non autenticata (storage/unauthenticated). Effettua di nuovo l’accesso.'
-        : 'Session expired or unauthenticated (storage/unauthenticated). Please sign in again.';
-    case 'storage/quota-exceeded':
-      return isIt
-        ? 'Quota Firebase Storage superata (storage/quota-exceeded).'
-        : 'Firebase Storage quota exceeded (storage/quota-exceeded).';
-    case 'storage/retry-limit-exceeded':
-      return isIt
-        ? 'Connessione a Firebase Storage scaduta (storage/retry-limit-exceeded). Controlla la rete e il bucket.'
-        : 'Firebase Storage request timed out (storage/retry-limit-exceeded). Check network and bucket setup.';
-    case 'storage/canceled':
-      return isIt
-        ? 'Caricamento annullato (storage/canceled).'
-        : 'Upload canceled (storage/canceled).';
-    case 'permission-denied':
-      return isIt
-        ? 'Permesso negato dalle regole Firestore (permission-denied). Pubblica firestore.rules nella console Firebase.'
-        : 'Permission denied by Firestore rules (permission-denied). Publish firestore.rules in Firebase Console.';
-    default:
-      return isIt
-        ? `Firebase Storage non disponibile (${code}).`
-        : `Firebase Storage unavailable (${code}).`;
-  }
 }
 
 export async function uploadUserAvatar(
@@ -4351,124 +4296,75 @@ export async function uploadUserAvatar(
     return {
       ok: false,
       error: isIt ? 'ID utente non valido.' : 'Invalid user id.',
-      storageCode: 'invalid-uid',
+      code: 'invalid-uid',
     };
   }
-  if (!assets.storageBlob || assets.storageBlob.size <= 0 || assets.storageBlob.size > 5 * 1024 * 1024) {
+  if (!assets?.dataUrl || !isSafeAvatarDataUrl(assets.dataUrl)) {
     return {
       ok: false,
       error: isIt
-        ? 'Dimensione immagine non valida (deve essere > 0 e ≤ 5 MB).'
-        : 'Invalid image size (must be > 0 and ≤ 5 MB).',
-      storageCode: 'invalid-size',
-    };
-  }
-  if (
-    assets.storageContentType !== 'image/webp' &&
-    assets.storageContentType !== 'image/jpeg'
-  ) {
-    return {
-      ok: false,
-      error: isIt
-        ? 'Formato immagine non supportato.'
-        : 'Unsupported image format.',
-      storageCode: 'invalid-format',
+        ? 'L’immagine compressa supera il limite di 85 KB o ha un formato non valido.'
+        : 'The compressed image exceeds the 85 KB limit or has an invalid format.',
+      code: 'invalid-avatar-data',
     };
   }
 
   const version = Date.now();
   const userRef = doc(db, 'users', uid);
+  const avatarRef = doc(db, 'users', uid, 'avatar', 'current');
 
   // Repair legacy /users/{uid} docs before updating avatar metadata so strict rules succeed
   await repairLegacyUserProfileIfNeeded(uid);
 
-  let storageCode = 'unknown';
-  let storageErrMsg = '';
-
-  // Primary path: Firebase Storage
+  // Atomic Firestore-only save (Spark free plan compatible — zero Firebase Storage required)
   try {
-    const objRef = storageRef(storage, `avatars/${uid}/profile.${assets.storageExt}`);
-    await uploadBytes(objRef, assets.storageBlob, {
-      contentType: assets.storageContentType,
-      cacheControl: 'public, max-age=3600',
-    });
-    const downloadUrl = await getDownloadURL(objRef);
-    if (!isSafeAvatarUrl(downloadUrl)) {
-      storageCode = 'invalid-download-url';
-      storageErrMsg = isIt
-        ? 'URL di download restituito da Storage non valido.'
-        : 'Invalid download URL returned by Storage.';
-    } else if (downloadUrl.length > 512) {
-      storageCode = 'url-too-long';
-      storageErrMsg = isIt
-        ? 'URL dell’immagine troppo lungo per le regole del profilo (> 512 caratteri).'
-        : 'Image URL exceeds profile rule limit (> 512 characters).';
-    } else {
-      await updateDoc(userRef, {
-        photoUrl: downloadUrl,
-        avatarVersion: version,
-        updatedAt: serverTimestamp(),
-      });
-      // Clean up alternate extension + any old fallback doc (best effort)
-      const altExt = assets.storageExt === 'webp' ? 'jpg' : 'webp';
-      deleteObject(storageRef(storage, `avatars/${uid}/profile.${altExt}`)).catch(() => undefined);
-      deleteObject(storageRef(storage, `avatars/${uid}/profile.png`)).catch(() => undefined);
-      deleteDoc(doc(db, 'users', uid, 'avatar', 'current')).catch(() => undefined);
-      return {
-        ok: true,
-        mode: 'storage',
-        photoUrl: downloadUrl,
-        avatarVersion: version,
-      };
-    }
-  } catch (storageErr) {
-    storageCode = extractFirebaseErrorCode(storageErr);
-    storageErrMsg = describeStorageError(storageCode, isIt);
-    console.error('[BioChess][Profile] Firebase Storage upload failed:', storageCode, storageErr);
-  }
-
-  // Fallback path: isolated publicly readable sub-doc /users/{uid}/avatar/current (<= 85KB)
-  // Always surface a visible warning describing the real Storage error (never hide it silently).
-  if (!assets.fallbackDataUrl || !isSafeAvatarDataUrl(assets.fallbackDataUrl)) {
-    return {
-      ok: false,
-      error: isIt
-        ? `${storageErrMsg} Anche il salvataggio alternativo non è disponibile perché l’immagine supera il limite.`
-        : `${storageErrMsg} Fallback save is also unavailable because the image exceeds the size limit.`,
-      storageCode,
-    };
-  }
-  try {
-    await setDoc(doc(db, 'users', uid, 'avatar', 'current'), {
+    const batch = writeBatch(db);
+    batch.set(avatarRef, {
       uid,
-      dataUrl: assets.fallbackDataUrl,
+      dataUrl: assets.dataUrl,
       updatedAtMs: version,
     });
-    await updateDoc(userRef, {
+    batch.update(userRef, {
       photoUrl: '',
       avatarVersion: version,
       updatedAt: serverTimestamp(),
     });
+    await batch.commit();
     return {
       ok: true,
-      mode: 'firestore_fallback',
+      mode: 'firestore',
       photoUrl: '',
       avatarVersion: version,
-      warning: isIt
-        ? `Foto salvata tramite fallback Firestore perché Firebase Storage ha risposto con errore: ${storageErrMsg}`
-        : `Photo saved via Firestore fallback because Firebase Storage returned an error: ${storageErrMsg}`,
-      storageCode,
+      width: assets.width,
+      height: assets.height,
     };
   } catch (fsErr) {
-    const fsCode = extractFirebaseErrorCode(fsErr);
-    console.error('[BioChess][Profile] Avatar fallback Firestore write failed:', fsCode, fsErr);
+    const code = extractFirebaseErrorCode(fsErr);
+    console.error('[BioChess][Profile] Avatar Firestore write failed:', code, fsErr);
+    if (code === 'permission-denied') {
+      return {
+        ok: false,
+        error: isIt
+          ? 'Permesso negato dalle regole Firestore (permission-denied). Pubblica firestore.rules nella console Firebase.'
+          : 'Permission denied by Firestore rules (permission-denied). Publish firestore.rules in Firebase Console.',
+        code,
+      };
+    }
+    if (code === 'unauthenticated') {
+      return {
+        ok: false,
+        error: isIt
+          ? 'Sessione scaduta o non autenticata (unauthenticated). Effettua di nuovo l’accesso.'
+          : 'Session expired or unauthenticated (unauthenticated). Please sign in again.',
+        code,
+      };
+    }
     return {
       ok: false,
       error: isIt
-        ? `${storageErrMsg} Fallback Firestore fallito (${fsCode}). Pubblica sia storage.rules che firestore.rules nella console Firebase.`
-        : `${storageErrMsg} Firestore fallback failed (${fsCode}). Publish both storage.rules and firestore.rules in Firebase Console.`,
-      storageCode,
-      firestoreCode: fsCode,
+        ? `Impossibile salvare la foto profilo su Firestore (${code}).`
+        : `Could not save profile photo to Firestore (${code}).`,
+      code,
     };
   }
 }
@@ -4483,31 +4379,19 @@ export async function removeUserAvatar(
   }
   await repairLegacyUserProfileIfNeeded(uid);
 
-  const cleanupResults = await Promise.allSettled([
-    deleteObject(storageRef(storage, `avatars/${uid}/profile.webp`)),
-    deleteObject(storageRef(storage, `avatars/${uid}/profile.jpg`)),
-    deleteObject(storageRef(storage, `avatars/${uid}/profile.png`)),
-    deleteDoc(doc(db, 'users', uid, 'avatar', 'current')),
-  ]);
-  for (const res of cleanupResults) {
-    if (res.status === 'rejected') {
-      const code = extractFirebaseErrorCode(res.reason);
-      if (code !== 'storage/object-not-found' && code !== 'not-found') {
-        console.warn('[BioChess][Profile] Avatar cleanup warning:', code, res.reason);
-      }
-    }
-  }
-
   try {
-    await updateDoc(doc(db, 'users', uid), {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', uid, 'avatar', 'current'));
+    batch.update(doc(db, 'users', uid), {
       photoUrl: '',
       avatarVersion: 0,
       updatedAt: serverTimestamp(),
     });
+    await batch.commit();
     return { ok: true };
   } catch (error) {
     const code = extractFirebaseErrorCode(error);
-    console.error('[BioChess][Profile] Avatar metadata clear failed:', code, error);
+    console.error('[BioChess][Profile] Avatar removal failed:', code, error);
     return {
       ok: false,
       error: isIt
