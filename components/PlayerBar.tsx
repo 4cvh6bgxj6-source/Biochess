@@ -7,6 +7,7 @@ import { countryCodeToFlag } from '@/lib/world-languages';
 import type { UiDictionary } from '@/lib/i18n';
 import { ChessPiece } from './ChessPiece';
 import { ChessTitleBadge } from './ChessTitleBadge';
+import { PlayerAvatar } from './PlayerAvatar';
 
 interface PlayerBarProps {
   player: GamePlayerInfo;
@@ -19,6 +20,7 @@ interface PlayerBarProps {
   capturedPieces: Array<'p' | 'n' | 'b' | 'r' | 'q'>;
   materialAdvantage: number;
   dict?: UiDictionary;
+  onOpenProfile?: (uid: string) => void;
 }
 
 function formatClock(ms: number): string {
@@ -44,12 +46,14 @@ export function PlayerBar({
   capturedPieces,
   materialAdvantage,
   dict,
+  onOpenProfile,
 }: PlayerBarProps) {
   const isLowTime = timeControl !== 'unlimited' && timeMs > 0 && timeMs <= 20000;
   const botDef = player.isBot && player.botId ? BOT_DEFINITIONS[player.botId] : null;
   const isDummyBot = Boolean(player.isBot && player.botId === 'dummy');
   const capturedColor: PieceColor = color === 'w' ? 'b' : 'w';
   const activeTurn = isGameActive && isTurn;
+  const canOpenProfile = Boolean(!player.isBot && player.uid && onOpenProfile);
 
   const flagBadge = botDef
     ? botDef.badgeEmoji
@@ -58,18 +62,39 @@ export function PlayerBar({
   const colorLabel =
     color === 'w' ? (dict?.colorWhite ?? 'White') : (dict?.colorBlack ?? 'Black');
 
+  const avatarNode = botDef ? (
+    <div className="w-10 h-10 rounded bg-[#262421] border border-[#3C3A36] shrink-0 flex items-center justify-center p-1.5">
+      <ChessPiece type={botDef.pieceType} color={color} />
+    </div>
+  ) : player.isBot ? (
+    <div className="w-10 h-10 rounded bg-[#262421] border border-[#3C3A36] shrink-0 flex items-center justify-center p-1.5">
+      <Bot className="w-5 h-5 text-[#81B64C]" />
+    </div>
+  ) : (
+    <PlayerAvatar
+      uid={player.uid}
+      username={player.username}
+      photoUrl={player.photoUrl}
+      avatarVersion={player.avatarVersion}
+      size="md"
+    />
+  );
+
   return (
     <div className="flex items-center justify-between gap-3 py-1.5">
       <div className="flex items-center gap-2.5 min-w-0">
-        <div className="w-10 h-10 rounded bg-[#262421] border border-[#3C3A36] shrink-0 flex items-center justify-center p-1.5">
-          {botDef ? (
-            <ChessPiece type={botDef.pieceType} color={color} />
-          ) : player.isBot ? (
-            <Bot className="w-5 h-5 text-[#81B64C]" />
-          ) : (
-            <User className="w-5 h-5 text-[#BABABA]" />
-          )}
-        </div>
+        {canOpenProfile ? (
+          <button
+            type="button"
+            onClick={() => onOpenProfile?.(player.uid!)}
+            aria-label={player.username}
+            className="shrink-0 rounded-md focus:outline-none focus:ring-2 focus:ring-[#81B64C] hover:opacity-90 transition-opacity cursor-pointer"
+          >
+            {avatarNode}
+          </button>
+        ) : (
+          avatarNode
+        )}
 
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 text-sm leading-tight">
@@ -79,7 +104,17 @@ export function PlayerBar({
               </span>
             )}
             <ChessTitleBadge elo={isDummyBot ? null : player.elo} size="xs" />
-            <span className="font-bold text-white truncate">{player.username}</span>
+            {canOpenProfile ? (
+              <button
+                type="button"
+                onClick={() => onOpenProfile?.(player.uid!)}
+                className="font-bold text-white hover:text-[#81B64C] transition-colors truncate cursor-pointer"
+              >
+                {player.username}
+              </button>
+            ) : (
+              <span className="font-bold text-white truncate">{player.username}</span>
+            )}
             <span className="text-[#9E9D9A] font-mono-tabular text-xs shrink-0">
               ({isDummyBot ? '?' : player.elo})
             </span>

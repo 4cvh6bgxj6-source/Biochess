@@ -227,7 +227,11 @@ export interface LocalMoveEvalContext {
 export function patchLocalMoveEvaluation(
   game: GameState,
   ctx: LocalMoveEvalContext,
-  evalResult: { quality: GameMove['quality']; cpLoss: number }
+  evalResult: {
+    quality: GameMove['quality'];
+    cpLoss: number;
+    classification?: GameMove['classification'];
+  }
 ): GameState | null {
   const existing = game.moves[ctx.plyIndex];
   if (
@@ -239,16 +243,22 @@ export function patchLocalMoveEvaluation(
     return null;
   }
   const safeQuality = evalResult.quality || 'good';
+  const safeClassification = evalResult.classification;
   const safeCpLoss = Number.isFinite(evalResult.cpLoss)
     ? Math.max(0, Math.round(evalResult.cpLoss))
     : 0;
-  if (existing.quality === safeQuality && existing.cpLoss === safeCpLoss) {
+  if (
+    existing.quality === safeQuality &&
+    existing.classification === safeClassification &&
+    existing.cpLoss === safeCpLoss
+  ) {
     return null;
   }
   const nextMoves = game.moves.slice();
   nextMoves[ctx.plyIndex] = {
     ...existing,
     quality: safeQuality,
+    ...(safeClassification ? { classification: safeClassification } : {}),
     cpLoss: safeCpLoss,
   };
   return {
@@ -374,8 +384,13 @@ export function applyLocalPlayerMove(params: {
   const lastMove = prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined;
   const movePromo = moveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined;
 
-  let evalResult: { quality: GameMove['quality']; cpLoss?: number } = {
+  let evalResult: {
+    quality: GameMove['quality'];
+    classification?: GameMove['classification'];
+    cpLoss?: number;
+  } = {
     quality: undefined,
+    classification: undefined,
     cpLoss: undefined,
   };
   if (!deferEvaluation) {
@@ -389,7 +404,7 @@ export function applyLocalPlayerMove(params: {
         baseMovesCount
       );
     } catch {
-      evalResult = { quality: 'good', cpLoss: 0 };
+      evalResult = { quality: 'good', classification: 'good', cpLoss: 0 };
     }
   }
 
@@ -413,6 +428,7 @@ export function applyLocalPlayerMove(params: {
     captured: moveRes.captured,
     promotion: moveRes.promotion,
     ...(evalResult.quality ? { quality: evalResult.quality } : {}),
+    ...(evalResult.classification ? { classification: evalResult.classification } : {}),
     ...(typeof evalResult.cpLoss === 'number' && Number.isFinite(evalResult.cpLoss)
       ? { cpLoss: Math.max(0, Math.round(evalResult.cpLoss)) }
       : {}),

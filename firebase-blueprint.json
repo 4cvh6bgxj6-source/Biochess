@@ -98,6 +98,20 @@
             "royal",
             "sandstone"
           ]
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "avatarVersion": {
+          "type": "number"
+        },
+        "peakElo": {
+          "type": "number"
+        },
+        "usernameChangedAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -625,6 +639,15 @@
         "greatCount": {
           "type": "number"
         },
+        "bestCount": {
+          "type": "number"
+        },
+        "excellentCount": {
+          "type": "number"
+        },
+        "trickyCount": {
+          "type": "number"
+        },
         "goodCount": {
           "type": "number"
         },
@@ -698,12 +721,117 @@
         }
       },
       "required": ["puzzleId", "attempts", "solvedAtMs"]
+    },
+    "UserAvatarDoc": {
+      "title": "UserAvatarDoc",
+      "description": "Isolated compressed avatar image fallback stored outside /users/{uid} to keep leaderboard reads compact.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dataUrl": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 85000,
+          "pattern": "^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$"
+        },
+        "updatedAtMs": {
+          "type": "number"
+        }
+      },
+      "required": ["uid", "dataUrl", "updatedAtMs"]
+    },
+    "PublicProfileStats": {
+      "title": "PublicProfileStats",
+      "description": "Publicly readable non-PII summary of a player's Stockfish move qualities, puzzle progress, and Academy progress.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "peakElo": { "type": "number" },
+        "reviewsCount": { "type": "number" },
+        "avgAccuracyPct": { "type": "number" },
+        "openingAcc": { "type": "number" },
+        "middlegameAcc": { "type": "number" },
+        "endgameAcc": { "type": "number" },
+        "brilliantCount": { "type": "number" },
+        "greatCount": { "type": "number" },
+        "bestCount": { "type": "number" },
+        "excellentCount": { "type": "number" },
+        "goodCount": { "type": "number" },
+        "trickyCount": { "type": "number" },
+        "inaccuracyCount": { "type": "number" },
+        "mistakeCount": { "type": "number" },
+        "blunderCount": { "type": "number" },
+        "hasSplitQualityCounts": { "type": "boolean" },
+        "puzzlesSolvedCount": { "type": "number" },
+        "puzzlesTotalCount": { "type": "number" },
+        "puzzlesFirstTryCount": { "type": "number" },
+        "puzzlesTotalAttempts": { "type": "number" },
+        "academyLevelTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "academyLevelOrder": { "type": "number" },
+        "academyLessonsCompleted": { "type": "number" },
+        "academyLessonsTotal": { "type": "number" },
+        "academyStepsCompleted": { "type": "number" },
+        "academyStepsTotal": { "type": "number" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": [
+        "uid",
+        "peakElo",
+        "reviewsCount",
+        "avgAccuracyPct",
+        "openingAcc",
+        "middlegameAcc",
+        "endgameAcc",
+        "brilliantCount",
+        "greatCount",
+        "bestCount",
+        "excellentCount",
+        "goodCount",
+        "trickyCount",
+        "inaccuracyCount",
+        "mistakeCount",
+        "blunderCount",
+        "hasSplitQualityCounts",
+        "puzzlesSolvedCount",
+        "puzzlesTotalCount",
+        "puzzlesFirstTryCount",
+        "puzzlesTotalAttempts",
+        "academyLevelTitle",
+        "academyLevelOrder",
+        "academyLessonsCompleted",
+        "academyLessonsTotal",
+        "academyStepsCompleted",
+        "academyStepsTotal",
+        "updatedAtMs"
+      ]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Public player profile and ELO rating (no PII)."
+    },
+    "/users/{uid}/avatar/{avatarId}": {
+      "schema": { "$ref": "#/entities/UserAvatarDoc" },
+      "description": "Publicly readable isolated avatar image fallback (owner-writable only)."
+    },
+    "/users/{uid}/publicProfile/{statsId}": {
+      "schema": { "$ref": "#/entities/PublicProfileStats" },
+      "description": "Publicly readable non-PII training and move quality summary (owner-writable only)."
     },
     "/users/{uid}/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/SavedGameReview" },

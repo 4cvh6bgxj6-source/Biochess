@@ -35,6 +35,7 @@ import { ChessBoard } from './ChessBoard';
 import { ChessPiece } from './ChessPiece';
 import { ChessTitleBadge } from './ChessTitleBadge';
 import { MoveQualityBadge } from './MoveQualityBadge';
+import { PlayerAvatar } from './PlayerAvatar';
 
 export type LobbyTab = 'challenge' | 'bots' | 'leaderboard';
 
@@ -58,6 +59,7 @@ interface LobbyViewProps {
   onRespondChallenge: (challengeId: string, accept: boolean) => void;
   onStartBotGame: (botId: BotId, timeControl: TimeControlId, colorPref: ColorPref) => void;
   initialTargetUsername?: string;
+  onOpenProfile?: (uid: string) => void;
 }
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
@@ -85,6 +87,7 @@ export function LobbyView({
   onRespondChallenge,
   onStartBotGame,
   initialTargetUsername = '',
+  onOpenProfile,
 }: LobbyViewProps) {
   const [timeControl, setTimeControl] = useState<TimeControlId>('blitz_5_0');
   const [colorPref, setColorPref] = useState<ColorPref>('random');
@@ -585,20 +588,53 @@ export function LobbyView({
                   ) : (
                     onlinePlayers.map((p) => {
                       const flag = countryCodeToFlag(p.country);
+                      const canOpen = Boolean(p.uid && onOpenProfile);
                       return (
                         <div
                           key={p.username}
-                          className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                          className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-[#2A2825] transition-colors"
                         >
-                          <div className="min-w-0 flex items-center gap-1.5">
-                            {flag && (
-                              <span className="text-sm leading-none shrink-0" aria-hidden="true">
-                                {flag}
+                          {canOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenProfile?.(p.uid!)}
+                              className="min-w-0 flex items-center gap-2 text-left hover:text-[#81B64C] transition-colors cursor-pointer"
+                            >
+                              <PlayerAvatar
+                                uid={p.uid}
+                                username={p.username}
+                                photoUrl={p.photoUrl}
+                                avatarVersion={p.avatarVersion}
+                                size="xs"
+                              />
+                              {flag && (
+                                <span className="text-sm leading-none shrink-0" aria-hidden="true">
+                                  {flag}
+                                </span>
+                              )}
+                              <ChessTitleBadge elo={p.elo} size="xs" />
+                              <span className="font-bold text-white hover:text-[#81B64C] truncate">
+                                {p.username}
                               </span>
-                            )}
-                            <ChessTitleBadge elo={p.elo} size="xs" />
-                            <span className="font-bold text-white truncate">{p.username}</span>
-                          </div>
+                            </button>
+                          ) : (
+                            <div className="min-w-0 flex items-center gap-2">
+                              <PlayerAvatar
+                                uid={p.uid}
+                                username={p.username}
+                                photoUrl={p.photoUrl}
+                                avatarVersion={p.avatarVersion}
+                                size="xs"
+                              />
+                              {flag && (
+                                <span className="text-sm leading-none shrink-0" aria-hidden="true">
+                                  {flag}
+                                </span>
+                              )}
+                              <ChessTitleBadge elo={p.elo} size="xs" />
+                              <span className="font-bold text-white truncate">{p.username}</span>
+                            </div>
+                          )}
                           <span className="text-[#9E9D9A] font-mono-tabular shrink-0">
                             {p.elo} ELO ·{' '}
                             {p.status === 'online' ? dict.available : dict.inGame}
@@ -776,13 +812,56 @@ export function LobbyView({
                     ) : (
                       leaderboard.map((p, idx) => {
                         const flag = countryCodeToFlag(p.country);
+                        const canOpen = Boolean(p.uid && onOpenProfile);
+                        if (canOpen) {
+                          return (
+                            <button
+                              key={p.uid || p.username}
+                              type="button"
+                              onClick={() => onOpenProfile?.(p.uid!)}
+                              className="w-full px-3 py-2 flex items-center justify-between gap-2 text-xs text-left hover:bg-[#2B2926] transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="font-mono-tabular text-[#8B8987] w-4 shrink-0">
+                                  {idx + 1}.
+                                </span>
+                                <PlayerAvatar
+                                  uid={p.uid}
+                                  username={p.username}
+                                  photoUrl={p.photoUrl}
+                                  avatarVersion={p.avatarVersion}
+                                  size="xs"
+                                />
+                                {flag && (
+                                  <span className="text-sm leading-none shrink-0" aria-hidden="true">
+                                    {flag}
+                                  </span>
+                                )}
+                                <ChessTitleBadge elo={p.elo} size="xs" />
+                                <span className="font-bold text-white truncate">{p.username}</span>
+                              </div>
+                              <span className="font-mono-tabular text-[#81B64C] font-bold shrink-0">
+                                {p.elo}
+                              </span>
+                            </button>
+                          );
+                        }
                         return (
                           <div
                             key={p.username}
-                            className="px-3 py-2 flex items-center justify-between text-xs"
+                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                           >
                             <div className="flex items-center gap-2 min-w-0">
-                              <span className="font-mono-tabular text-[#8B8987] w-4">{idx + 1}.</span>
+                              <span className="font-mono-tabular text-[#8B8987] w-4 shrink-0">
+                                {idx + 1}.
+                              </span>
+                              <PlayerAvatar
+                                uid={p.uid}
+                                username={p.username}
+                                photoUrl={p.photoUrl}
+                                avatarVersion={p.avatarVersion}
+                                size="xs"
+                              />
                               {flag && (
                                 <span className="text-sm leading-none shrink-0" aria-hidden="true">
                                   {flag}
@@ -791,7 +870,7 @@ export function LobbyView({
                               <ChessTitleBadge elo={p.elo} size="xs" />
                               <span className="font-bold text-white truncate">{p.username}</span>
                             </div>
-                            <span className="font-mono-tabular text-[#81B64C] font-bold">
+                            <span className="font-mono-tabular text-[#81B64C] font-bold shrink-0">
                               {p.elo}
                             </span>
                           </div>
@@ -837,28 +916,40 @@ export function LobbyView({
             {activeTab === 'bots' && (
               <div className="pt-3 border-t border-[#3C3A36] space-y-2">
                 <p className="text-[11px] text-[#9E9D9A]">{dict.reviewOnlyCoachDesc}</p>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9E9D9A]">
-                  <span className="inline-flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[11px] text-[#9E9D9A]">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
                     <MoveQualityBadge quality="brilliant" size="sm" lang={lang} />
                     <span>{dict.mqBrilliant}</span>
                   </span>
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
                     <MoveQualityBadge quality="great" size="sm" lang={lang} />
                     <span>{dict.mqGreat}</span>
                   </span>
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                    <MoveQualityBadge quality="best" size="sm" lang={lang} />
+                    <span>{dict.mqBest}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                    <MoveQualityBadge quality="excellent" size="sm" lang={lang} />
+                    <span>{dict.mqExcellent}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
                     <MoveQualityBadge quality="good" size="sm" lang={lang} />
                     <span>{dict.mqGood}</span>
                   </span>
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                    <MoveQualityBadge quality="tricky" size="sm" lang={lang} />
+                    <span>{dict.mqTricky}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
                     <MoveQualityBadge quality="neutral" size="sm" lang={lang} />
                     <span>{dict.mqInaccuracy}</span>
                   </span>
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
                     <MoveQualityBadge quality="mistake" size="sm" lang={lang} />
                     <span>{dict.mqMistake}</span>
                   </span>
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
                     <MoveQualityBadge quality="blunder" size="sm" lang={lang} />
                     <span>{dict.mqBlunder}</span>
                   </span>

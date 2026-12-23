@@ -88,6 +88,12 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Validation Blueprints (Pillar 2: Strict Keys, Types, Boundaries, Identity)
     // -------------------------------------------------------------------------
+    function isValidPhotoUrl(url) {
+      return url is string &&
+        url.size() <= 512 &&
+        (url == '' || url.matches('^https://(firebasestorage|storage)\\.googleapis\\.com/[^\\s"<>]+$'));
+    }
+
     function isValidUserProfile(data) {
       return data.keys().hasAll([
           'uid', 'username', 'key', 'elo', 'wins', 'losses', 'draws',
@@ -98,7 +104,11 @@ service cloud.firestore {
           (('lang' in data) ? 1 : 0) +
           (('country' in data) ? 1 : 0) +
           (('boardTheme' in data) ? 1 : 0) +
-          (('pieceSet' in data) ? 1 : 0)
+          (('pieceSet' in data) ? 1 : 0) +
+          (('photoUrl' in data) ? 1 : 0) +
+          (('avatarVersion' in data) ? 1 : 0) +
+          (('peakElo' in data) ? 1 : 0) +
+          (('usernameChangedAt' in data) ? 1 : 0)
         ) &&
         isValidId(data.uid) &&
         isValidUsername(data.username) &&
@@ -115,6 +125,10 @@ service cloud.firestore {
         (!('country' in data) || isValidCountryCode(data.country)) &&
         (!('boardTheme' in data) || isValidBoardTheme(data.boardTheme)) &&
         (!('pieceSet' in data) || isValidPieceSet(data.pieceSet)) &&
+        (!('photoUrl' in data) || isValidPhotoUrl(data.photoUrl)) &&
+        (!('avatarVersion' in data) || (data.avatarVersion is int && data.avatarVersion >= 0)) &&
+        (!('peakElo' in data) || (data.peakElo is int && data.peakElo >= 100 && data.peakElo <= 10000)) &&
+        (!('usernameChangedAt' in data) || data.usernameChangedAt is timestamp) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -306,13 +320,23 @@ service cloud.firestore {
           (('lang' in ext) ? 1 : 0) +
           (('country' in ext) ? 1 : 0) +
           (('boardTheme' in ext) ? 1 : 0) +
-          (('pieceSet' in ext) ? 1 : 0)
+          (('pieceSet' in ext) ? 1 : 0) +
+          (('photoUrl' in ext) ? 1 : 0) +
+          (('avatarVersion' in ext) ? 1 : 0) +
+          (('peakElo' in ext) ? 1 : 0) +
+          (('usernameChangedAt' in ext) ? 1 : 0)
         ) &&
         ext.uid == uid &&
         ext.elo is int && ext.elo >= 0 && ext.elo <= 10000 &&
         ext.wins is int && ext.wins >= 0 && ext.wins <= 1000000 &&
         ext.losses is int && ext.losses >= 0 && ext.losses <= 1000000 &&
         ext.draws is int && ext.draws >= 0 && ext.draws <= 1000000;
+    }
+
+    function canChangeUsername(ext) {
+      return !('usernameChangedAt' in ext) ||
+        (ext.usernameChangedAt is timestamp &&
+          request.time >= ext.usernameChangedAt + duration.value(30, 'd'));
     }
 
     function isValidEloSettlement(inc, ext) {
@@ -371,7 +395,12 @@ service cloud.firestore {
           'mistakeCount', 'blunderCount', 'missedWinCount', 'movesCount',
           'source', 'pgn', 'createdAtMs'
         ]) &&
-        data.keys().size() == 21 &&
+        data.keys().size() == (
+          21 +
+          (('bestCount' in data) ? 1 : 0) +
+          (('excellentCount' in data) ? 1 : 0) +
+          (('trickyCount' in data) ? 1 : 0)
+        ) &&
         isValidEntityId(data.id) &&
         data.whiteUsername is string && data.whiteUsername.size() >= 1 && data.whiteUsername.size() <= 32 &&
         data.blackUsername is string && data.blackUsername.size() >= 1 && data.blackUsername.size() <= 32 &&
@@ -384,6 +413,9 @@ service cloud.firestore {
         data.endgameAcc is int && data.endgameAcc >= 0 && data.endgameAcc <= 100 &&
         data.brilliantCount is int && data.brilliantCount >= 0 && data.brilliantCount <= 2000 &&
         data.greatCount is int && data.greatCount >= 0 && data.greatCount <= 2000 &&
+        (!('bestCount' in data) || (data.bestCount is int && data.bestCount >= 0 && data.bestCount <= 2000)) &&
+        (!('excellentCount' in data) || (data.excellentCount is int && data.excellentCount >= 0 && data.excellentCount <= 2000)) &&
+        (!('trickyCount' in data) || (data.trickyCount is int && data.trickyCount >= 0 && data.trickyCount <= 2000)) &&
         data.goodCount is int && data.goodCount >= 0 && data.goodCount <= 2000 &&
         data.inaccuracyCount is int && data.inaccuracyCount >= 0 && data.inaccuracyCount <= 2000 &&
         data.mistakeCount is int && data.mistakeCount >= 0 && data.mistakeCount <= 2000 &&
@@ -393,6 +425,63 @@ service cloud.firestore {
         data.source in ['biochess', 'pgn'] &&
         data.pgn is string && data.pgn.size() <= 8000 &&
         data.createdAtMs is int && data.createdAtMs > 0;
+    }
+
+    function isValidUserAvatarDoc(data, uid) {
+      return data.keys().hasAll(['uid', 'dataUrl', 'updatedAtMs']) &&
+        data.keys().hasOnly(['uid', 'dataUrl', 'updatedAtMs']) &&
+        data.uid == uid &&
+        isValidId(data.uid) &&
+        data.dataUrl is string &&
+        data.dataUrl.size() >= 32 &&
+        data.dataUrl.size() <= 85000 &&
+        data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$') &&
+        data.updatedAtMs is int &&
+        data.updatedAtMs > 0;
+    }
+
+    function isValidPublicProfileStats(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'peakElo', 'reviewsCount', 'avgAccuracyPct',
+          'openingAcc', 'middlegameAcc', 'endgameAcc',
+          'brilliantCount', 'greatCount', 'bestCount', 'excellentCount',
+          'goodCount', 'trickyCount', 'inaccuracyCount', 'mistakeCount',
+          'blunderCount', 'hasSplitQualityCounts',
+          'puzzlesSolvedCount', 'puzzlesTotalCount', 'puzzlesFirstTryCount',
+          'puzzlesTotalAttempts', 'academyLevelTitle', 'academyLevelOrder',
+          'academyLessonsCompleted', 'academyLessonsTotal',
+          'academyStepsCompleted', 'academyStepsTotal', 'updatedAtMs'
+        ]) &&
+        data.keys().size() == 28 &&
+        data.uid == uid &&
+        isValidId(data.uid) &&
+        data.peakElo is int && data.peakElo >= 100 && data.peakElo <= 10000 &&
+        data.reviewsCount is int && data.reviewsCount >= 0 && data.reviewsCount <= 100000 &&
+        data.avgAccuracyPct is int && data.avgAccuracyPct >= 0 && data.avgAccuracyPct <= 100 &&
+        data.openingAcc is int && data.openingAcc >= 0 && data.openingAcc <= 100 &&
+        data.middlegameAcc is int && data.middlegameAcc >= 0 && data.middlegameAcc <= 100 &&
+        data.endgameAcc is int && data.endgameAcc >= 0 && data.endgameAcc <= 100 &&
+        data.brilliantCount is int && data.brilliantCount >= 0 && data.brilliantCount <= 1000000 &&
+        data.greatCount is int && data.greatCount >= 0 && data.greatCount <= 1000000 &&
+        data.bestCount is int && data.bestCount >= 0 && data.bestCount <= 1000000 &&
+        data.excellentCount is int && data.excellentCount >= 0 && data.excellentCount <= 1000000 &&
+        data.goodCount is int && data.goodCount >= 0 && data.goodCount <= 1000000 &&
+        data.trickyCount is int && data.trickyCount >= 0 && data.trickyCount <= 1000000 &&
+        data.inaccuracyCount is int && data.inaccuracyCount >= 0 && data.inaccuracyCount <= 1000000 &&
+        data.mistakeCount is int && data.mistakeCount >= 0 && data.mistakeCount <= 1000000 &&
+        data.blunderCount is int && data.blunderCount >= 0 && data.blunderCount <= 1000000 &&
+        data.hasSplitQualityCounts is bool &&
+        data.puzzlesSolvedCount is int && data.puzzlesSolvedCount >= 0 && data.puzzlesSolvedCount <= 10000 &&
+        data.puzzlesTotalCount is int && data.puzzlesTotalCount >= 0 && data.puzzlesTotalCount <= 10000 &&
+        data.puzzlesFirstTryCount is int && data.puzzlesFirstTryCount >= 0 && data.puzzlesFirstTryCount <= 10000 &&
+        data.puzzlesTotalAttempts is int && data.puzzlesTotalAttempts >= 0 && data.puzzlesTotalAttempts <= 1000000 &&
+        data.academyLevelTitle is string && data.academyLevelTitle.size() >= 1 && data.academyLevelTitle.size() <= 64 &&
+        data.academyLevelOrder is int && data.academyLevelOrder >= 1 && data.academyLevelOrder <= 10 &&
+        data.academyLessonsCompleted is int && data.academyLessonsCompleted >= 0 && data.academyLessonsCompleted <= 1000 &&
+        data.academyLessonsTotal is int && data.academyLessonsTotal >= 0 && data.academyLessonsTotal <= 1000 &&
+        data.academyStepsCompleted is int && data.academyStepsCompleted >= 0 && data.academyStepsCompleted <= 10000 &&
+        data.academyStepsTotal is int && data.academyStepsTotal >= 0 && data.academyStepsTotal <= 10000 &&
+        data.updatedAtMs is int && data.updatedAtMs > 0;
     }
 
     function isValidSolvedPuzzle(data) {
@@ -451,6 +540,24 @@ service cloud.firestore {
                 (!('boardTheme' in incoming()) || isValidBoardTheme(incoming().boardTheme)) &&
                 (!('pieceSet' in incoming()) || isValidPieceSet(incoming().pieceSet))
               ) ||
+              // Action: Update profile avatar metadata (Storage URL or isolated fallback version)
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['photoUrl', 'avatarVersion', 'updatedAt']) &&
+                (!('photoUrl' in incoming()) || isValidPhotoUrl(incoming().photoUrl)) &&
+                (!('avatarVersion' in incoming()) || (incoming().avatarVersion is int && incoming().avatarVersion >= 0))
+              ) ||
+              // Action: Rename username with server-enforced 30-day cooldown + atomic claim reservation
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['username', 'key', 'usernameChangedAt', 'updatedAt']) &&
+                canChangeUsername(existing()) &&
+                isValidUsername(incoming().username) &&
+                isValidUsernameKey(incoming().key) &&
+                incoming().key == incoming().username.lower() &&
+                incoming().key != existing().key &&
+                incoming().usernameChangedAt == request.time &&
+                existsAfter(/databases/$(database)/documents/usernames/$(incoming().key)) &&
+                getAfter(/databases/$(database)/documents/usernames/$(incoming().key)).data.uid == uid
+              ) ||
               // Action: Migrate legacy account (< 100 ELO) up to minimum 100 ELO floor
               (
                 incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'updatedAt']) &&
@@ -458,12 +565,23 @@ service cloud.firestore {
                 incoming().elo is int &&
                 incoming().elo == 100
               ) ||
-              // Action: Settle completed match ELO (+50/+20 win / -76/-5 loss / 0 draw, min 100)
+              // Action: Settle completed match ELO (+50/+20 win / -76/-5 loss / 0 draw, min 100) + monotonic peakElo
               (
-                incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'wins', 'losses', 'draws', 'activeGameId', 'updatedAt']) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['elo', 'peakElo', 'wins', 'losses', 'draws', 'activeGameId', 'updatedAt']) &&
                 incoming().activeGameId is string && incoming().activeGameId.size() <= 128 &&
                 (incoming().activeGameId == '' || isValidEntityId(incoming().activeGameId)) &&
-                isValidEloSettlement(incoming(), existing())
+                isValidEloSettlement(incoming(), existing()) &&
+                (
+                  !('peakElo' in incoming()) ||
+                  incoming().peakElo == existing().get('peakElo', -1) ||
+                  (
+                    incoming().peakElo is int &&
+                    incoming().peakElo >= incoming().elo &&
+                    incoming().peakElo <= 10000 &&
+                    incoming().peakElo >= existing().get('peakElo', existing().elo) &&
+                    incoming().peakElo <= (incoming().elo > existing().get('peakElo', existing().elo) ? incoming().elo : existing().get('peakElo', existing().elo))
+                  )
+                )
               )
             )
           ) ||
@@ -538,10 +656,51 @@ service cloud.firestore {
 
         allow delete: if false;
       }
+
+      // -----------------------------------------------------------------------
+      // /users/{uid}/avatar/{avatarId} - Publicly readable isolated avatar image
+      // -----------------------------------------------------------------------
+      match /avatar/{avatarId} {
+        allow get: if isVerified() &&
+          isValidId(uid) &&
+          avatarId == 'current';
+
+        allow list: if false;
+
+        allow create, update: if isVerified() &&
+          isValidId(uid) &&
+          uid == request.auth.uid &&
+          avatarId == 'current' &&
+          isValidUserAvatarDoc(incoming(), uid);
+
+        allow delete: if isVerified() &&
+          isValidId(uid) &&
+          uid == request.auth.uid &&
+          avatarId == 'current';
+      }
+
+      // -----------------------------------------------------------------------
+      // /users/{uid}/publicProfile/{statsId} - Public non-PII training stats
+      // -----------------------------------------------------------------------
+      match /publicProfile/{statsId} {
+        allow get: if isVerified() &&
+          isValidId(uid) &&
+          statsId == 'stats';
+
+        allow list: if false;
+
+        allow create, update: if isVerified() &&
+          isValidId(uid) &&
+          uid == request.auth.uid &&
+          statsId == 'stats' &&
+          isValidPublicProfileStats(incoming(), uid);
+
+        allow delete: if false;
+      }
     }
 
     // -------------------------------------------------------------------------
-    // /usernames/{usernameKey} - Immutable Unique Username Reservation
+    // /usernames/{usernameKey} - Unique Username Reservation (owner release on rename)
     // -------------------------------------------------------------------------
     match /usernames/{usernameKey} {
       allow get: if isVerified() && isValidUsernameKey(usernameKey);
@@ -554,7 +713,12 @@ service cloud.firestore {
         incoming().username.lower() == usernameKey &&
         incoming().createdAt == request.time;
 
-      allow update, delete: if false;
+      allow update: if false;
+
+      allow delete: if isVerified() &&
+        isValidUsernameKey(usernameKey) &&
+        existing().uid == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.key != usernameKey;
     }
 
     // -------------------------------------------------------------------------

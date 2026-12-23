@@ -20,6 +20,7 @@ export type VisualMoveQuality =
   | MoveQuality
   | 'best'
   | 'excellent'
+  | 'tricky'
   | 'forced'
   | 'inaccuracy'
   | 'missed_win';
@@ -84,6 +85,42 @@ export interface PlayerSummary {
   country?: string;
   boardTheme?: import('./board-themes').BoardThemeId;
   pieceSet?: import('./board-themes').PieceSetId;
+  photoUrl?: string;
+  avatarVersion?: number;
+  peakElo?: number;
+  createdAtMs?: number;
+  usernameChangedAtMs?: number;
+}
+
+export interface PublicProfileStats {
+  uid: string;
+  peakElo: number;
+  reviewsCount: number;
+  avgAccuracyPct: number;
+  openingAcc: number;
+  middlegameAcc: number;
+  endgameAcc: number;
+  brilliantCount: number;
+  greatCount: number;
+  bestCount: number;
+  excellentCount: number;
+  goodCount: number;
+  trickyCount: number;
+  inaccuracyCount: number;
+  mistakeCount: number;
+  blunderCount: number;
+  hasSplitQualityCounts: boolean;
+  puzzlesSolvedCount: number;
+  puzzlesTotalCount: number;
+  puzzlesFirstTryCount: number;
+  puzzlesTotalAttempts: number;
+  academyLevelTitle: string;
+  academyLevelOrder: number;
+  academyLessonsCompleted: number;
+  academyLessonsTotal: number;
+  academyStepsCompleted: number;
+  academyStepsTotal: number;
+  updatedAtMs: number;
 }
 
 export interface ChatMessage {
@@ -103,6 +140,7 @@ export interface GameMove {
   captured?: string;
   promotion?: string;
   quality?: MoveQuality;
+  classification?: VisualMoveQuality;
   cpLoss?: number;
   timestamp: number;
 }
@@ -122,6 +160,8 @@ export interface GamePlayerInfo {
   isBot: boolean;
   botId?: BotId;
   country?: string;
+  photoUrl?: string;
+  avatarVersion?: number;
 }
 
 export interface GameState {
@@ -192,6 +232,9 @@ export interface SavedGameReview {
   endgameAcc: number;
   brilliantCount: number;
   greatCount: number;
+  bestCount?: number;
+  excellentCount?: number;
+  trickyCount?: number;
   goodCount: number;
   inaccuracyCount: number;
   mistakeCount: number;

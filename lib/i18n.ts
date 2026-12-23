@@ -156,6 +156,7 @@ export interface UiDictionary {
   mqBest: string;
   mqExcellent: string;
   mqGood: string;
+  mqTricky: string;
   mqForced: string;
   mqInaccuracy: string;
   mqMistake: string;
@@ -454,6 +455,7 @@ const IT: UiDictionary = {
   mqBest: 'Migliore',
   mqExcellent: 'Ottima',
   mqGood: 'Buona',
+  mqTricky: 'Tricky',
   mqForced: 'Forzata',
   mqInaccuracy: 'Imprecisione',
   mqMistake: 'Errore',
@@ -764,6 +766,7 @@ const EN: UiDictionary = {
   mqBest: 'Best',
   mqExcellent: 'Excellent',
   mqGood: 'Good',
+  mqTricky: 'Tricky',
   mqForced: 'Forced',
   mqInaccuracy: 'Inaccuracy',
   mqMistake: 'Mistake',
@@ -1074,6 +1077,7 @@ const ES: UiDictionary = {
   mqBest: 'Mejor',
   mqExcellent: 'Excelente',
   mqGood: 'Buena',
+  mqTricky: 'Tricky',
   mqForced: 'Forzada',
   mqInaccuracy: 'Imprecisión',
   mqMistake: 'Error',
@@ -1332,6 +1336,7 @@ const FR: UiDictionary = {
   mqBest: 'Meilleur',
   mqExcellent: 'Excellent',
   mqGood: 'Bon',
+  mqTricky: 'Piégeux',
   mqForced: 'Forcé',
   mqInaccuracy: 'Imprécision',
   mqMistake: 'Erreur',
@@ -1583,6 +1588,7 @@ const DE: UiDictionary = {
   mqBest: 'Bester',
   mqExcellent: 'Exzellent',
   mqGood: 'Gut',
+  mqTricky: 'Knifflig',
   mqForced: 'Erzwungen',
   mqInaccuracy: 'Ungenau',
   mqMistake: 'Fehler',
@@ -1832,6 +1838,7 @@ const PT: UiDictionary = {
   mqBest: 'Melhor',
   mqExcellent: 'Excelente',
   mqGood: 'Bom',
+  mqTricky: 'Tricky',
   mqForced: 'Forçado',
   mqInaccuracy: 'Imprecisão',
   mqMistake: 'Erro',
@@ -2076,6 +2083,7 @@ const RU: UiDictionary = {
   mqBest: 'Лучший',
   mqExcellent: 'Сильно',
   mqGood: 'Хорошо',
+  mqTricky: 'Коварный',
   mqForced: 'Вынужд.',
   mqInaccuracy: 'Неточность',
   mqMistake: 'Ошибка',
@@ -2301,6 +2309,7 @@ const ZH: UiDictionary = {
   mqBest: '最佳',
   mqExcellent: '极佳',
   mqGood: '好棋',
+  mqTricky: '棘手',
   mqForced: '唯一着',
   mqInaccuracy: '不精确',
   mqMistake: '失误',
@@ -2527,6 +2536,7 @@ const JA: UiDictionary = {
   mqBest: '最善',
   mqExcellent: '優秀',
   mqGood: '良手',
+  mqTricky: 'トリッキー',
   mqForced: '絶対手',
   mqInaccuracy: '疑問手',
   mqMistake: '悪手',
@@ -2753,6 +2763,7 @@ const KO: UiDictionary = {
   mqBest: '최선',
   mqExcellent: '우수',
   mqGood: '좋은 수',
+  mqTricky: '까다로운',
   mqForced: '유일수',
   mqInaccuracy: '부정확',
   mqMistake: '실수',
@@ -2979,6 +2990,7 @@ const AR: UiDictionary = {
   mqBest: 'الأفضل',
   mqExcellent: 'قوية',
   mqGood: 'جيدة',
+  mqTricky: 'مخادعة',
   mqForced: 'إجبارية',
   mqInaccuracy: 'عدم دقة',
   mqMistake: 'خطأ',
@@ -3521,7 +3533,7 @@ export function getLocalizedMoveQualityText(
   const dict = getUiDict(lang);
 
   const normalizedKey: MoveQuality =
-    quality === 'inaccuracy'
+    quality === 'inaccuracy' || quality === 'tricky'
       ? 'neutral'
       : quality === 'best' || quality === 'excellent' || quality === 'forced'
         ? 'good'
@@ -3634,12 +3646,14 @@ export function getLocalizedMoveQualityText(
   const extendedSubtitlesIt: Partial<Record<VisualMoveQuality, string>> = {
     best: 'Prima scelta di Stockfish nella posizione',
     excellent: 'Mossa molto precisa, quasi pari alla migliore',
+    tricky: 'Mossa tattica che crea difficoltà pratiche e richiede una risposta precisa',
     forced: 'Unica mossa legale disponibile sulla scacchiera',
     missed_win: 'Occasione vincente mancata nella posizione',
   };
   const extendedSubtitlesEn: Partial<Record<VisualMoveQuality, string>> = {
     best: "Stockfish's top choice in this position",
     excellent: 'Very strong move, almost equal to the best choice',
+    tricky: 'Tactical move posing practical problems that require a precise reply',
     forced: 'Only legal move available on the board',
     missed_win: 'Missed a clear winning opportunity',
   };
@@ -3651,6 +3665,7 @@ export function getLocalizedMoveQualityText(
     best: dict.mqBest,
     excellent: dict.mqExcellent,
     good: dict.mqGood,
+    tricky: dict.mqTricky,
     forced: dict.mqForced,
     neutral: dict.mqInaccuracy,
     inaccuracy: dict.mqInaccuracy,

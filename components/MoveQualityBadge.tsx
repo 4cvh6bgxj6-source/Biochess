@@ -66,6 +66,16 @@ export const QUALITY_META: Record<VisualMoveQuality, QualityMetaEntry> = {
     borderClass: 'border-[#789B54]/45',
     chipBgClass: 'bg-[#789B54]/14',
   },
+  tricky: {
+    symbol: '!?',
+    title: 'Tricky',
+    subtitle: 'Tactical move posing practical problems that require a precise reply',
+    bgClass: 'bg-[#9B59B6]',
+    gradientClass: 'bg-gradient-to-b from-[#B36FD6] to-[#7D3C98]',
+    textClass: 'text-[#D49DF0]',
+    borderClass: 'border-[#9B59B6]/55',
+    chipBgClass: 'bg-[#9B59B6]/16',
+  },
   book: {
     symbol: 'B',
     title: 'Book',
@@ -212,6 +222,18 @@ function QualityGlyphSvg({ quality }: { quality: VisualMoveQuality }) {
             strokeLinecap="round"
             strokeLinejoin="round"
           />
+        </svg>
+      );
+    case 'tricky':
+      return (
+        <svg viewBox="0 0 24 24" className="w-[74%] h-[74%]" fill="none" aria-hidden="true">
+          <path d="M6.3 5.2H8.9L8.3 13.8H6.9L6.3 5.2Z" fill="white" />
+          <circle cx="7.6" cy="17.2" r="1.45" fill="white" />
+          <path
+            d="M11.4 8.2C11.4 6.2 12.9 5 15.1 5C17.2 5 18.6 6.2 18.6 8C18.6 9.4 17.8 10.2 16.6 11C15.8 11.5 15.6 12 15.6 13.1V13.6H13.6V12.9C13.6 11.3 14.1 10.4 15.2 9.6C16.1 9 16.4 8.6 16.4 8C16.4 7.2 15.8 6.8 15 6.8C14.1 6.8 13.5 7.3 13.5 8.3H11.4V8.2Z"
+            fill="white"
+          />
+          <circle cx="14.6" cy="17.2" r="1.45" fill="white" />
         </svg>
       );
     case 'book':

@@ -30,10 +30,10 @@ import type {
   DailyPuzzle,
   GameMove,
   GameState,
-  MoveQuality,
   PieceColor,
+  VisualMoveQuality,
 } from '@/lib/types';
-import { computePostGameReview } from '@/lib/chess-bot';
+import { computePostGameReview, evaluatePlayedMoveWithStockfish } from '@/lib/chess-bot';
 import { soundFX } from '@/lib/sound';
 import {
   getLocalizedPuzzleDifficulty,
@@ -44,9 +44,55 @@ import {
 } from '@/lib/i18n';
 import { getLocalizedPuzzleHint, getLocalizedPuzzleTitle } from '@/lib/puzzles';
 import { ChessBoard, type BoardArrow, type BoardHighlight, type PremoveItem } from './ChessBoard';
+import { EvaluationBar } from './EvaluationBar';
 import { PlayerBar } from './PlayerBar';
 import { MatchChat } from './MatchChat';
 import { getQualityMeta, MoveQualityBadge } from './MoveQualityBadge';
+import { GameOverModal, type GameOverMode, type GameOverQualityCounts } from './GameOverModal';
+import { usePositionEvalBar } from '@/hooks/usePositionEvalBar';
+
+// Persists dismissed end-game modal IDs across re-renders, history browsing,
+// and returning from Coach Review so the popup never appears twice for the same match.
+const dismissedGameOverModalIds = new Set<string>();
+
+export function computePlayerQualityCounts(
+  gameId: string,
+  moves: GameMove[],
+  myColor: PieceColor,
+  isBotGame: boolean,
+  showMoveAnalysis: boolean,
+  enrichedByKey: Record<string, { classification: VisualMoveQuality; cpLoss: number }>
+): GameOverQualityCounts {
+  const counts: GameOverQualityCounts = {
+    book: 0,
+    brilliant: 0,
+    great: 0,
+    best: 0,
+    excellent: 0,
+    good: 0,
+    tricky: 0,
+    neutral: 0,
+    mistake: 0,
+    blunder: 0,
+  };
+  if (!showMoveAnalysis) return counts;
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    if (!m || m.color !== myColor) continue;
+    const key = `${gameId}:${i}:${m.from}:${m.to}:${m.fen}`;
+    const q =
+      m.classification ??
+      enrichedByKey[key]?.classification ??
+      (isBotGame ? undefined : m.quality);
+    if (!q) continue;
+    if (q === 'inaccuracy' || q === 'neutral') counts.neutral += 1;
+    else if (q === 'missed_win') counts.mistake += 1;
+    else if (q === 'forced') counts.good += 1;
+    else if (q === 'tricky') counts.tricky += 1;
+    else if (q in counts) counts[q as keyof GameOverQualityCounts] += 1;
+  }
+  return counts;
+}
 
 export interface GameWorkspaceProps {
   mode?: 'match' | 'puzzle';
@@ -74,6 +120,9 @@ export interface GameWorkspaceProps {
   onBackToLobby?: () => void;
   onFinishAndReview?: () => void;
   onOpenCoachStudio?: () => void;
+  onNewBot?: () => void;
+  onNewOnlineGame?: () => void;
+  onNewDummyGame?: () => void;
   // Puzzle mode props
   puzzle?: DailyPuzzle | null;
   isPuzzleSolved?: boolean;
@@ -85,6 +134,8 @@ export interface GameWorkspaceProps {
   lang?: string;
   muted: boolean;
   onToggleMute: () => void;
+  onOpenProfile?: (uid: string) => void;
+  playerAvatarsByUid?: Record<string, { photoUrl?: string; avatarVersion?: number }>;
 }
 
 const PIECE_SCORE: Record<'p' | 'n' | 'b' | 'r' | 'q', number> = {
@@ -166,6 +217,11 @@ export function GameWorkspace(props: GameWorkspaceProps) {
       onBackToLobby={props.onBackToLobby || (() => {})}
       onFinishAndReview={props.onFinishAndReview}
       onOpenCoachStudio={props.onOpenCoachStudio}
+      onNewBot={props.onNewBot}
+      onNewOnlineGame={props.onNewOnlineGame}
+      onNewDummyGame={props.onNewDummyGame}
+      onOpenProfile={props.onOpenProfile}
+      playerAvatarsByUid={props.playerAvatarsByUid}
     />
   );
 }
@@ -834,6 +890,11 @@ function MatchGameWorkspace({
   onBackToLobby,
   onFinishAndReview,
   onOpenCoachStudio,
+  onNewBot,
+  onNewOnlineGame,
+  onNewDummyGame,
+  onOpenProfile,
+  playerAvatarsByUid,
 }: {
   game: GameState;
   myUid?: string;
@@ -862,6 +923,11 @@ function MatchGameWorkspace({
   onBackToLobby: () => void;
   onFinishAndReview?: () => void;
   onOpenCoachStudio?: () => void;
+  onNewBot?: () => void;
+  onNewOnlineGame?: () => void;
+  onNewDummyGame?: () => void;
+  onOpenProfile?: (uid: string) => void;
+  playerAvatarsByUid?: Record<string, { photoUrl?: string; avatarVersion?: number }>;
 }) {
   const myColor: PieceColor = (() => {
     if (myUid) {
@@ -871,7 +937,10 @@ function MatchGameWorkspace({
     if (!game.white.isBot && game.white.username.toLowerCase() === myUsername.toLowerCase()) {
       return 'w';
     }
-    return 'b';
+    if (!game.black.isBot && game.black.username.toLowerCase() === myUsername.toLowerCase()) {
+      return 'b';
+    }
+    return game.white.isBot ? 'b' : 'w';
   })();
 
   const [flipped, setFlipped] = useState(false);
@@ -894,6 +963,175 @@ function MatchGameWorkspace({
   // Online PvP matches: NO live hints/badges during play; full review unlocks at the end.
   const showMoveAnalysis = Boolean(game.isBotGame) || !isActive;
 
+  // For finished online games (whose Firestore moves only store the base MoveQuality union),
+  // enrich displayed classifications in-memory via the exact same Stockfish 19 pipeline
+  // used in Bot, Dummy, and Coach AI review — keeping Firestore rules completely untouched.
+  const [onlineClassByPly, setOnlineClassByPly] = useState<
+    Record<string, { classification: VisualMoveQuality; cpLoss: number }>
+  >({});
+  const onlineClassByPlyRef = useRef<
+    Record<string, { classification: VisualMoveQuality; cpLoss: number }>
+  >({});
+  const [onlineAnalysisProgress, setOnlineAnalysisProgress] = useState<{
+    gameId: string;
+    completed: number;
+    total: number;
+    isAnalyzing: boolean;
+  }>({ gameId: '', completed: 0, total: 0, isAnalyzing: false });
+  const [dismissedModalTick, setDismissedModalTick] = useState(0);
+  const [localEvalTimeoutGameId, setLocalEvalTimeoutGameId] = useState<string | null>(null);
+
+  const isGameOverModalOpen =
+    !isActive && !dismissedGameOverModalIds.has(game.id) && dismissedModalTick >= 0;
+
+  const dismissGameOverModal = () => {
+    if (!dismissedGameOverModalIds.has(game.id)) {
+      dismissedGameOverModalIds.add(game.id);
+      setDismissedModalTick((n) => n + 1);
+    }
+  };
+
+  // Safety cap so legacy saved local games lacking `classification` never spin indefinitely
+  useEffect(() => {
+    if (isActive || !game.isBotGame || !isGameOverModalOpen) return;
+    const targetId = game.id;
+    const t = setTimeout(() => setLocalEvalTimeoutGameId(targetId), 12000);
+    return () => clearTimeout(t);
+  }, [game.id, game.isBotGame, isActive, isGameOverModalOpen]);
+
+  useEffect(() => {
+    const hasMissingClass = game.moves.some(
+      (m, idx) =>
+        !m.classification &&
+        !onlineClassByPlyRef.current[`${game.id}:${idx}:${m.from}:${m.to}:${m.fen}`]
+    );
+    if (!hasMissingClass || game.moves.length === 0) {
+      return;
+    }
+    // During active local Dummy/Bot games, ChessApp's scheduler already classifies every move.
+    // For finished games or signed-in Bot/Dummy games reloaded from Firestore (which only stores
+    // coarse 7-value quality), enrich missing classifications via the exact same Stockfish 19 pipeline.
+    if (isActive && (!game.isBotGame || game.id.startsWith('local_game_'))) {
+      return;
+    }
+    const delayMs = isActive && game.isBotGame ? 1500 : 0;
+    let cancelled = false;
+    const ac = new AbortController();
+    const startFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+    const gameId = game.id;
+    const snapshotMoves = game.moves;
+    const total = snapshotMoves.length;
+
+    const runEnrich = async () => {
+      if (cancelled || ac.signal.aborted) return;
+      setOnlineAnalysisProgress({ gameId, completed: 0, total, isAnalyzing: true });
+      let completed = 0;
+      for (let i = 0; i < total; i++) {
+        if (ac.signal.aborted) break;
+        const m = snapshotMoves[i];
+        const key = `${gameId}:${i}:${m.from}:${m.to}:${m.fen}`;
+        if (m.classification || onlineClassByPlyRef.current[key]) {
+          completed += 1;
+          setOnlineAnalysisProgress({ gameId, completed, total, isAnalyzing: completed < total });
+          continue;
+        }
+        const fenBefore = i === 0 ? startFen : snapshotMoves[i - 1]?.fen || startFen;
+        const prev = i > 0 ? snapshotMoves[i - 1] : undefined;
+        try {
+          const evalRes = await evaluatePlayedMoveWithStockfish(
+            fenBefore,
+            m.from,
+            m.to,
+            m.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+            prev ? { to: prev.to, captured: prev.captured } : undefined,
+            i,
+            { depthPreset: 'balanced', signal: ac.signal }
+          );
+          if (ac.signal.aborted || evalRes.aborted) break;
+          if (evalRes.isDefinitive !== false) {
+            const nextEntry = {
+              classification: evalRes.classification,
+              cpLoss: evalRes.cpLoss,
+            };
+            onlineClassByPlyRef.current[key] = nextEntry;
+            setOnlineClassByPly((cur) => {
+              if (
+                cur[key]?.classification === nextEntry.classification &&
+                cur[key]?.cpLoss === nextEntry.cpLoss
+              ) {
+                return cur;
+              }
+              return {
+                ...cur,
+                [key]: nextEntry,
+              };
+            });
+          }
+        } catch {
+          // Non-fatal: do not overwrite with a shallow fallback
+        }
+        completed += 1;
+        if (!ac.signal.aborted) {
+          setOnlineAnalysisProgress({ gameId, completed, total, isAnalyzing: completed < total });
+        }
+      }
+      if (!ac.signal.aborted) {
+        setOnlineAnalysisProgress({ gameId, completed: total, total, isAnalyzing: false });
+      }
+    };
+
+    if (delayMs > 0) {
+      const timer = window.setTimeout(() => {
+        void runEnrich();
+      }, delayMs);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+        ac.abort();
+      };
+    }
+
+    void runEnrich();
+    return () => {
+      cancelled = true;
+      ac.abort();
+    };
+  }, [game.id, game.isBotGame, game.moves, isActive]);
+
+  const isOnlineAnalyzingNow =
+    !isActive &&
+    !game.isBotGame &&
+    game.moves.length > 0 &&
+    (onlineAnalysisProgress.gameId !== game.id || onlineAnalysisProgress.isAnalyzing);
+  const currentOnlineProgress =
+    onlineAnalysisProgress.gameId === game.id
+      ? { completed: onlineAnalysisProgress.completed, total: onlineAnalysisProgress.total }
+      : { completed: 0, total: game.moves.length };
+
+  const getMoveDisplayQuality = (
+    move: GameMove | null | undefined,
+    idx: number
+  ): VisualMoveQuality | undefined => {
+    if (!move) return undefined;
+    if (move.classification) return move.classification;
+    const enriched = onlineClassByPly[`${game.id}:${idx}:${move.from}:${move.to}:${move.fen}`];
+    if (enriched) return enriched.classification;
+    // In Bot/Dummy games, never show a flattened/provisional coarse quality while Stockfish 19 is analyzing
+    if (game.isBotGame) return undefined;
+    return move.quality;
+  };
+
+  const getMoveDisplayCpLoss = (
+    move: GameMove | null | undefined,
+    idx: number
+  ): number | undefined => {
+    if (!move) return undefined;
+    const enriched = onlineClassByPly[`${game.id}:${idx}:${move.from}:${move.to}:${move.fen}`];
+    if (enriched) return enriched.cpLoss;
+    if (game.isBotGame && !move.classification) return undefined;
+    return move.cpLoss;
+  };
+
   const isInspectingHistory =
     viewMoveIndex !== null && viewMoveIndex < game.moves.length - 1;
 
@@ -905,6 +1143,17 @@ function MatchGameWorkspace({
     return game.moves[viewMoveIndex]?.fen || game.fen;
   }, [game.fen, game.moves, viewMoveIndex]);
 
+  // Show live Stockfish 19 vertical evaluation bar during Bot and Dummy games only
+  // (never during live online PvP games). Use slightly higher debounce during active play
+  // so move evaluation enters the Stockfish worker queue first and seeds the eval bar cache.
+  const showEvalBar = Boolean(game.isBotGame);
+  const liveEvalSnapshot = usePositionEvalBar(displayFen, {
+    enabled: showEvalBar,
+    depth: 11,
+    movetimeMs: 300,
+    debounceMs: isActive ? 260 : 110,
+  });
+
   const activeMoveIndex =
     viewMoveIndex === null
       ? game.moves.length - 1
@@ -914,12 +1163,19 @@ function MatchGameWorkspace({
 
   const lastMoveHighlight = useMemo(() => {
     if (!inspectedMove) return null;
+    const q = showMoveAnalysis
+      ? inspectedMove.classification ??
+        onlineClassByPly[
+          `${game.id}:${activeMoveIndex}:${inspectedMove.from}:${inspectedMove.to}:${inspectedMove.fen}`
+        ]?.classification ??
+        (game.isBotGame ? undefined : inspectedMove.quality)
+      : undefined;
     return {
       from: inspectedMove.from,
       to: inspectedMove.to,
-      quality: showMoveAnalysis ? inspectedMove.quality : undefined,
+      quality: q,
     };
-  }, [inspectedMove, showMoveAnalysis]);
+  }, [activeMoveIndex, game.id, game.isBotGame, inspectedMove, onlineClassByPly, showMoveAnalysis]);
 
   const material = useMemo(() => computeCaptured(game.moves), [game.moves]);
 
@@ -931,25 +1187,18 @@ function MatchGameWorkspace({
     }
   }, [game.moves.length, viewMoveIndex]);
 
-  const myQualityCounts = useMemo(() => {
-    const counts: Record<MoveQuality, number> = {
-      book: 0,
-      brilliant: 0,
-      great: 0,
-      good: 0,
-      neutral: 0,
-      mistake: 0,
-      blunder: 0,
-    };
-    if (!showMoveAnalysis) return counts;
-    for (const m of game.moves) {
-      if (m.color !== myColor) continue;
-      if (m.quality && m.quality in counts) {
-        counts[m.quality] += 1;
-      }
-    }
-    return counts;
-  }, [game.moves, myColor, showMoveAnalysis]);
+  const myQualityCounts = useMemo(
+    () =>
+      computePlayerQualityCounts(
+        game.id,
+        game.moves,
+        myColor,
+        Boolean(game.isBotGame),
+        showMoveAnalysis,
+        onlineClassByPly
+      ),
+    [game.id, game.isBotGame, game.moves, myColor, onlineClassByPly, showMoveAnalysis]
+  );
 
   const reviewData = useMemo(() => {
     if (!showMoveAnalysis) return null;
@@ -961,12 +1210,17 @@ function MatchGameWorkspace({
     const idxs: number[] = [];
     for (let i = 0; i < game.moves.length; i++) {
       const m = game.moves[i];
-      if (m.color === myColor && (m.quality === 'mistake' || m.quality === 'blunder')) {
+      if (m.color !== myColor) continue;
+      const q =
+        m.classification ??
+        onlineClassByPly[`${game.id}:${i}:${m.from}:${m.to}:${m.fen}`]?.classification ??
+        (game.isBotGame ? undefined : m.quality);
+      if (q === 'mistake' || q === 'blunder' || q === 'missed_win') {
         idxs.push(i);
       }
     }
     return idxs;
-  }, [game.moves, myColor, showMoveAnalysis]);
+  }, [game.id, game.isBotGame, game.moves, myColor, onlineClassByPly, showMoveAnalysis]);
 
   function playMoveHistorySound(idx: number) {
     const move = game.moves[idx];
@@ -999,8 +1253,16 @@ function MatchGameWorkspace({
   const topColor: PieceColor = orientation === 'w' ? 'b' : 'w';
   const bottomColor: PieceColor = orientation;
 
-  const topPlayer = topColor === 'w' ? game.white : game.black;
-  const bottomPlayer = bottomColor === 'w' ? game.white : game.black;
+  const rawTopPlayer = topColor === 'w' ? game.white : game.black;
+  const rawBottomPlayer = bottomColor === 'w' ? game.white : game.black;
+  const topAvatar = !rawTopPlayer.isBot && rawTopPlayer.uid ? playerAvatarsByUid?.[rawTopPlayer.uid] : undefined;
+  const bottomAvatar = !rawBottomPlayer.isBot && rawBottomPlayer.uid ? playerAvatarsByUid?.[rawBottomPlayer.uid] : undefined;
+  const topPlayer = topAvatar
+    ? { ...rawTopPlayer, photoUrl: rawTopPlayer.photoUrl || topAvatar.photoUrl, avatarVersion: topAvatar.avatarVersion ?? rawTopPlayer.avatarVersion }
+    : rawTopPlayer;
+  const bottomPlayer = bottomAvatar
+    ? { ...rawBottomPlayer, photoUrl: rawBottomPlayer.photoUrl || bottomAvatar.photoUrl, avatarVersion: bottomAvatar.avatarVersion ?? rawBottomPlayer.avatarVersion }
+    : rawBottomPlayer;
 
   const opponent = myColor === 'w' ? game.black : game.white;
   const isDummyTraining = Boolean(game.isBotGame && game.botId === 'dummy');
@@ -1160,9 +1422,13 @@ function MatchGameWorkspace({
   const evalMoveIdx = showingPlayerFocusAfterBot ? latestMyMoveEntry!.idx : activeMoveIndex;
   const botReplyMove = showingPlayerFocusAfterBot ? inspectedMove : null;
 
+  const evalMoveQuality = getMoveDisplayQuality(evalMove, evalMoveIdx);
+  const evalMoveCpLoss = getMoveDisplayCpLoss(evalMove, evalMoveIdx);
+  const botReplyQuality = getMoveDisplayQuality(botReplyMove, activeMoveIndex);
+
   const evalMeta =
-    showMoveAnalysis && evalMove?.quality
-      ? getQualityMeta(evalMove.quality, lang)
+    showMoveAnalysis && evalMoveQuality
+      ? getQualityMeta(evalMoveQuality, lang)
       : null;
 
   const bestMoveHint =
@@ -1175,63 +1441,74 @@ function MatchGameWorkspace({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Board + Player Bars */}
         <div className="lg:col-span-7 flex flex-col items-center">
-          <div className="w-full max-w-[600px]">
-            <PlayerBar
-              player={topPlayer}
-              color={topColor}
-              timeMs={topColor === 'w' ? whiteTimeMs : blackTimeMs}
-              timeControl={game.timeControl}
-              isTurn={game.turn === topColor}
-              isGameActive={isActive}
-              isSelf={topColor === myColor}
-              capturedPieces={topColor === 'w' ? material.capturedByWhite : material.capturedByBlack}
-              materialAdvantage={topColor === 'w' ? material.whiteAdv : material.blackAdv}
-              dict={dict}
-            />
+          <div className={`w-full ${showEvalBar ? 'max-w-[640px]' : 'max-w-[600px]'}`}>
+            <div className={showEvalBar ? 'pl-[32px] sm:pl-[40px]' : ''}>
+              <PlayerBar
+                player={topPlayer}
+                color={topColor}
+                timeMs={topColor === 'w' ? whiteTimeMs : blackTimeMs}
+                timeControl={game.timeControl}
+                isTurn={game.turn === topColor}
+                isGameActive={isActive}
+                isSelf={topColor === myColor}
+                capturedPieces={topColor === 'w' ? material.capturedByWhite : material.capturedByBlack}
+                materialAdvantage={topColor === 'w' ? material.whiteAdv : material.blackAdv}
+                dict={dict}
+                onOpenProfile={onOpenProfile}
+              />
+            </div>
 
-            <ChessBoard
-              key={game.id}
-              fen={displayFen}
-              moves={game.moves}
-              activeMoveCount={activeMoveIndex + 1}
-              orientation={orientation}
-              canInteract={canMoveNow}
-              canPremove={canPremoveNow}
-              playerColor={isDummyTraining ? null : myColor}
-              premoves={premoves}
-              onPremovesChange={setPremoves}
-              lastMove={lastMoveHighlight}
-              confirmedCheckmate={confirmedCheckmate}
-              arrowMode={arrowMode}
-              arrows={arrows}
-              highlights={highlights}
-              onArrowsChange={setArrows}
-              onHighlightsChange={setHighlights}
-              lang={lang}
-              onMove={(from, to, promo) => {
-                const branchFromPly =
-                  isDummyTraining && isInspectingHistory
-                    ? Math.max(0, activeMoveIndex + 1)
-                    : undefined;
-                setViewMoveIndex(null);
-                onMove(from, to, promo, branchFromPly);
-              }}
-            />
+            <div className="flex items-stretch gap-1.5 sm:gap-2">
+              {showEvalBar && <EvaluationBar snapshot={liveEvalSnapshot} lang={lang} />}
+              <div className="flex-1 min-w-0">
+                <ChessBoard
+                  key={game.id}
+                  fen={displayFen}
+                  moves={game.moves}
+                  activeMoveCount={activeMoveIndex + 1}
+                  orientation={orientation}
+                  canInteract={canMoveNow}
+                  canPremove={canPremoveNow}
+                  playerColor={isDummyTraining ? null : myColor}
+                  premoves={premoves}
+                  onPremovesChange={setPremoves}
+                  lastMove={lastMoveHighlight}
+                  confirmedCheckmate={confirmedCheckmate}
+                  arrowMode={arrowMode}
+                  arrows={arrows}
+                  highlights={highlights}
+                  onArrowsChange={setArrows}
+                  onHighlightsChange={setHighlights}
+                  lang={lang}
+                  onMove={(from, to, promo) => {
+                    const branchFromPly =
+                      isDummyTraining && isInspectingHistory
+                        ? Math.max(0, activeMoveIndex + 1)
+                        : undefined;
+                    setViewMoveIndex(null);
+                    onMove(from, to, promo, branchFromPly);
+                  }}
+                />
+              </div>
+            </div>
 
-            <PlayerBar
-              player={bottomPlayer}
-              color={bottomColor}
-              timeMs={bottomColor === 'w' ? whiteTimeMs : blackTimeMs}
-              timeControl={game.timeControl}
-              isTurn={game.turn === bottomColor}
-              isGameActive={isActive}
-              isSelf={bottomColor === myColor}
-              capturedPieces={
-                bottomColor === 'w' ? material.capturedByWhite : material.capturedByBlack
-              }
-              materialAdvantage={bottomColor === 'w' ? material.whiteAdv : material.blackAdv}
-              dict={dict}
-            />
+            <div className={showEvalBar ? 'pl-[32px] sm:pl-[40px]' : ''}>
+              <PlayerBar
+                player={bottomPlayer}
+                color={bottomColor}
+                timeMs={bottomColor === 'w' ? whiteTimeMs : blackTimeMs}
+                timeControl={game.timeControl}
+                isTurn={game.turn === bottomColor}
+                isGameActive={isActive}
+                isSelf={bottomColor === myColor}
+                capturedPieces={
+                  bottomColor === 'w' ? material.capturedByWhite : material.capturedByBlack
+                }
+                materialAdvantage={bottomColor === 'w' ? material.whiteAdv : material.blackAdv}
+                dict={dict}
+                onOpenProfile={onOpenProfile}
+              />
+            </div>
           </div>
         </div>
 
@@ -1313,17 +1590,20 @@ function MatchGameWorkspace({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular">
-                  <span className="text-[#D2B088] inline-flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono-tabular">
+                  <span className="text-[#D2B088] inline-flex items-center gap-1" title={dict.mqBook}>
                     <BookOpen className="w-3 h-3" />
                     {myQualityCounts.book}
                   </span>
-                  <span className="text-[#26D0C9]">!! {myQualityCounts.brilliant}</span>
-                  <span className="text-[#7AB3E0]">! {myQualityCounts.great}</span>
-                  <span className="text-[#9ED16A]">{dict.mqGood} {myQualityCounts.good}</span>
-                  <span className="text-[#E7C666]">?! {myQualityCounts.neutral}</span>
-                  <span className="text-[#F5A84B]">? {myQualityCounts.mistake}</span>
-                  <span className="text-[#F16562]">?? {myQualityCounts.blunder}</span>
+                  <span className="text-[#26D0C9]" title={dict.mqBrilliant}>!! {myQualityCounts.brilliant}</span>
+                  <span className="text-[#7AB3E0]" title={dict.mqGreat}>! {myQualityCounts.great}</span>
+                  <span className="text-[#9FD668]" title={dict.mqBest}>★ {myQualityCounts.best}</span>
+                  <span className="text-[#B2DB63]" title={dict.mqExcellent}>✓✓ {myQualityCounts.excellent}</span>
+                  <span className="text-[#A0C47B]" title={dict.mqGood}>✓ {myQualityCounts.good}</span>
+                  <span className="text-[#D49DF0]" title={dict.mqTricky}>!? {myQualityCounts.tricky}</span>
+                  <span className="text-[#E7C666]" title={dict.mqInaccuracy}>?! {myQualityCounts.neutral}</span>
+                  <span className="text-[#F5A84B]" title={dict.mqMistake}>? {myQualityCounts.mistake}</span>
+                  <span className="text-[#F16562]" title={dict.mqBlunder}>?? {myQualityCounts.blunder}</span>
                 </div>
               </div>
 
@@ -1383,9 +1663,17 @@ function MatchGameWorkspace({
           {showMoveAnalysis && evalMove && (
             <div className="px-3.5 py-2 bg-[#21201D] border-b border-[#3C3A36] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                {evalMove.quality && (
-                  <MoveQualityBadge quality={evalMove.quality} size="board" lang={lang} />
-                )}
+                {evalMoveQuality ? (
+                  <MoveQualityBadge quality={evalMoveQuality} size="board" lang={lang} />
+                ) : game.isBotGame ? (
+                  <span
+                    className="w-[22px] h-[22px] rounded-full bg-[#2B2926] border border-[#3C3A36] inline-flex items-center justify-center shrink-0"
+                    title={lang?.startsWith('it') ? 'Analisi Stockfish 19…' : 'Stockfish 19 analyzing…'}
+                    aria-label={lang?.startsWith('it') ? 'Analisi Stockfish 19' : 'Stockfish 19 analyzing'}
+                  >
+                    <Loader2 className="w-3 h-3 animate-spin text-[#81B64C]/85" />
+                  </span>
+                ) : null}
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-white truncate">
                     {isActive && game.isBotGame && evalMove.color === myColor && (
@@ -1396,6 +1684,10 @@ function MatchGameWorkspace({
                     <span className="font-mono-tabular mr-1.5">{evalMove.san}</span>
                     {evalMeta ? (
                       <span className={evalMeta.textClass}>{evalMeta.title}</span>
+                    ) : game.isBotGame ? (
+                      <span className="text-[#9E9D9A]">
+                        {lang?.startsWith('it') ? 'Analisi Stockfish 19…' : 'Analyzing…'}
+                      </span>
                     ) : (
                       <span className="text-[#9E9D9A]">{dict.evaluatedLabel}</span>
                     )}
@@ -1408,6 +1700,10 @@ function MatchGameWorkspace({
                       </span>
                     ) : evalMeta ? (
                       evalMeta.subtitle
+                    ) : game.isBotGame ? (
+                      lang?.startsWith('it')
+                        ? 'Classificazione definitiva in arrivo'
+                        : 'Final classification pending'
                     ) : (
                       dict.analyzedMoveFallback
                     )}
@@ -1418,7 +1714,11 @@ function MatchGameWorkspace({
                 {botReplyMove && (
                   <span className="px-1.5 py-0.5 rounded bg-[#2B2926] border border-[#3C3A36] text-[10px] font-mono-tabular text-[#C3C2C0] inline-flex items-center gap-1">
                     <span>Bot: {botReplyMove.san}</span>
-                    <MoveQualityBadge quality={botReplyMove.quality} size="sm" lang={lang} />
+                    {botReplyQuality ? (
+                      <MoveQualityBadge quality={botReplyQuality} size="sm" lang={lang} />
+                    ) : (
+                      <Loader2 className="w-2.5 h-2.5 animate-spin text-[#81B64C]/80 shrink-0" />
+                    )}
                   </span>
                 )}
                 {isActive && game.isBotGame && reviewData && (
@@ -1426,11 +1726,11 @@ function MatchGameWorkspace({
                     {reviewData.accuracyPct}%
                   </span>
                 )}
-                {evalMove.quality !== 'book' &&
-                  typeof evalMove.cpLoss === 'number' &&
-                  evalMove.cpLoss > 0 && (
+                {evalMoveQuality !== 'book' &&
+                  typeof evalMoveCpLoss === 'number' &&
+                  evalMoveCpLoss > 0 && (
                     <span className="text-[11px] font-mono-tabular text-[#9E9D9A]">
-                      -{(evalMove.cpLoss / 100).toFixed(1)}
+                      -{(evalMoveCpLoss / 100).toFixed(1)}
                     </span>
                   )}
               </div>
@@ -1493,9 +1793,14 @@ function MatchGameWorkspace({
                         }`}
                       >
                         <span className="truncate">{pair.white.move.san}</span>
-                        {showMoveAnalysis && (
-                          <MoveQualityBadge quality={pair.white.move.quality} size="sm" lang={lang} />
-                        )}
+                        {showMoveAnalysis && (() => {
+                          const wq = getMoveDisplayQuality(pair.white.move, pair.white.idx);
+                          return wq ? (
+                            <MoveQualityBadge quality={wq} size="sm" lang={lang} />
+                          ) : game.isBotGame ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-[#81B64C]/75 shrink-0" />
+                          ) : null;
+                        })()}
                       </button>
                     )}
                     {pair.black && (
@@ -1510,9 +1815,14 @@ function MatchGameWorkspace({
                         }`}
                       >
                         <span className="truncate">{pair.black.move.san}</span>
-                        {showMoveAnalysis && (
-                          <MoveQualityBadge quality={pair.black.move.quality} size="sm" lang={lang} />
-                        )}
+                        {showMoveAnalysis && (() => {
+                          const bq = getMoveDisplayQuality(pair.black.move, pair.black.idx);
+                          return bq ? (
+                            <MoveQualityBadge quality={bq} size="sm" lang={lang} />
+                          ) : game.isBotGame ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-[#81B64C]/75 shrink-0" />
+                          ) : null;
+                        })()}
                       </button>
                     )}
                   </div>
@@ -1715,6 +2025,59 @@ function MatchGameWorkspace({
           />
         </div>
       </div>
+
+      <GameOverModal
+        open={isGameOverModalOpen}
+        game={game}
+        myColor={myColor}
+        opponentName={opponent.username}
+        mode={(!game.isBotGame ? 'online' : isDummyTraining ? 'dummy' : 'bot') as GameOverMode}
+        counts={myQualityCounts}
+        accuracyPct={reviewData?.accuracyPct ?? null}
+        eloDelta={eloDeltaBadge}
+        isAnalyzing={
+          !game.isBotGame
+            ? isOnlineAnalyzingNow
+            : (onlineAnalysisProgress.gameId === game.id && onlineAnalysisProgress.isAnalyzing) ||
+              (localEvalTimeoutGameId !== game.id &&
+                game.moves.some(
+                  (m, idx) =>
+                    m.color === myColor &&
+                    !m.classification &&
+                    !onlineClassByPly[`${game.id}:${idx}:${m.from}:${m.to}:${m.fen}`]
+                ))
+        }
+        analysisProgress={
+          !game.isBotGame
+            ? currentOnlineProgress
+            : {
+                completed: game.moves.filter(
+                  (m, idx) =>
+                    m.color === myColor &&
+                    Boolean(
+                      m.classification ||
+                        onlineClassByPly[`${game.id}:${idx}:${m.from}:${m.to}:${m.fen}`]
+                    )
+                ).length,
+                total: game.moves.filter((m) => m.color === myColor).length,
+              }
+        }
+        rematchPending={rematchPending}
+        dict={dict}
+        lang={lang}
+        onClose={dismissGameOverModal}
+        onReview={
+          onOpenCoachStudio
+            ? () => onOpenCoachStudio()
+            : game.moves.length > 0
+              ? handleStartReview
+              : undefined
+        }
+        onRematch={onRematch}
+        onNewBot={onNewBot ?? onBackToLobby}
+        onNewOnlineGame={onNewOnlineGame ?? onBackToLobby}
+        onNewDummyGame={onNewDummyGame ?? onRematch}
+      />
     </div>
   );
 }

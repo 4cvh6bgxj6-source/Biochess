@@ -16,19 +16,19 @@ export const STOCKFISH_PRESETS: Record<
     depth: 9,
     movetimeMs: 420,
     deepVerifyDepth: 12,
-    deepVerifyMs: 700,
+    deepVerifyMs: 1000,
   },
   balanced: {
     depth: 12,
-    movetimeMs: 850,
+    movetimeMs: 950,
     deepVerifyDepth: 15,
-    deepVerifyMs: 1250,
+    deepVerifyMs: 1850,
   },
   deep: {
     depth: 15,
-    movetimeMs: 1600,
+    movetimeMs: 1800,
     deepVerifyDepth: 17,
-    deepVerifyMs: 2200,
+    deepVerifyMs: 2800,
   },
 };
 
@@ -222,7 +222,25 @@ class StockfishUciClient {
   private lastMultiPv = 1;
   private currentLineHandler: ((line: string) => void) | null = null;
   private activeSearchStop: (() => void) | null = null;
+  private activeErrorHandler: (() => void) | null = null;
   private disposed = false;
+
+  private resetTransport(): void {
+    const oldTransport = this.transport;
+    this.transport = null;
+    this.readyPromise = null;
+    this.lastMultiPv = 1;
+    this.currentLineHandler = null;
+    this.activeSearchStop = null;
+    this.activeErrorHandler = null;
+    if (oldTransport) {
+      try {
+        oldTransport.terminate();
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   private createTransport(): StockfishTransport | null {
     if (customDriverFactory) {
@@ -278,7 +296,13 @@ class StockfishUciClient {
 
       const bootTimeout = setTimeout(() => finish(false), 12000);
 
-      transport.onError?.(() => finish(false));
+      transport.onError?.(() => {
+        if (!settled) {
+          finish(false);
+        } else {
+          this.activeErrorHandler?.();
+        }
+      });
       transport.onMessage((rawLine) => {
         const lines = String(rawLine).split(/\r?\n/);
         for (const line of lines) {
@@ -324,27 +348,36 @@ class StockfishUciClient {
     });
   }
 
-  private sendAndWaitReady(command?: string): Promise<void> {
+  private sendAndWaitReady(command?: string): Promise<boolean> {
     const transport = this.transport;
-    if (!transport) return Promise.resolve();
-    return new Promise<void>((resolve) => {
+    if (!transport) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
       let done = false;
-      const timer = setTimeout(() => {
+      const finish = (ok: boolean) => {
         if (done) return;
         done = true;
-        this.currentLineHandler = null;
-        resolve();
-      }, 2500);
-      this.currentLineHandler = (line) => {
-        if (line === 'readyok' && !done) {
-          done = true;
-          clearTimeout(timer);
+        clearTimeout(timer);
+        if (this.currentLineHandler === onLine) {
           this.currentLineHandler = null;
-          resolve();
         }
+        if (this.activeErrorHandler === onErr) {
+          this.activeErrorHandler = null;
+        }
+        resolve(ok);
       };
-      if (command) transport.postMessage(command);
-      transport.postMessage('isready');
+      const onLine = (line: string) => {
+        if (line === 'readyok') finish(true);
+      };
+      const onErr = () => finish(false);
+      const timer = setTimeout(() => finish(false), 2500);
+      this.currentLineHandler = onLine;
+      this.activeErrorHandler = onErr;
+      try {
+        if (command) transport.postMessage(command);
+        transport.postMessage('isready');
+      } catch {
+        finish(false);
+      }
     });
   }
 
@@ -365,11 +398,17 @@ class StockfishUciClient {
       const movetimeMs = Math.max(120, Math.min(8000, options.movetimeMs ?? 850));
       const multiPv = Math.max(1, Math.min(4, options.multiPv ?? 1));
 
+      let isReady = false;
       if (multiPv !== this.lastMultiPv) {
-        await this.sendAndWaitReady(`setoption name MultiPV value ${multiPv}`);
-        this.lastMultiPv = multiPv;
+        isReady = await this.sendAndWaitReady(`setoption name MultiPV value ${multiPv}`);
+        if (isReady) this.lastMultiPv = multiPv;
       } else {
-        await this.sendAndWaitReady();
+        isReady = await this.sendAndWaitReady();
+      }
+
+      if (!isReady) {
+        this.resetTransport();
+        return null;
       }
 
       if (options.signal?.aborted || !this.transport) return null;
@@ -404,16 +443,20 @@ class StockfishUciClient {
 
         const softTimer = setTimeout(sendStop, movetimeMs);
         const hardTimer = setTimeout(() => {
-          finalize(null);
+          finalize(null, true);
         }, movetimeMs + 1500);
 
         const onAbort = () => {
           sendStop();
         };
+        const onWorkerError = () => {
+          finalize(null, true);
+        };
         options.signal?.addEventListener('abort', onAbort, { once: true });
         this.activeSearchStop = sendStop;
+        this.activeErrorHandler = onWorkerError;
 
-        const finalize = (bestMoveToken: string | null) => {
+        const finalize = (bestMoveToken: string | null, shouldResetTransport = false) => {
           if (settled) return;
           settled = true;
           clearTimeout(softTimer);
@@ -422,7 +465,13 @@ class StockfishUciClient {
           if (this.activeSearchStop === sendStop) {
             this.activeSearchStop = null;
           }
+          if (this.activeErrorHandler === onWorkerError) {
+            this.activeErrorHandler = null;
+          }
           this.currentLineHandler = null;
+          if (shouldResetTransport) {
+            this.resetTransport();
+          }
 
           if (options.signal?.aborted) {
             resolve(null);
@@ -444,7 +493,17 @@ class StockfishUciClient {
           }
 
           const sortedLines: StockfishLine[] = Array.from(bestByPv.values())
-            .sort((a, b) => a.multipv - b.multipv)
+            .sort((a, b) => {
+              if (a.depth !== b.depth) return b.depth - a.depth;
+              const scoreA =
+                (a.mateIn !== undefined ? (a.mateIn > 0 ? 30000 - a.mateIn : -30000 - a.mateIn) : a.scoreCpWhite) *
+                (turn === 'w' ? 1 : -1);
+              const scoreB =
+                (b.mateIn !== undefined ? (b.mateIn > 0 ? 30000 - b.mateIn : -30000 - b.mateIn) : b.scoreCpWhite) *
+                (turn === 'w' ? 1 : -1);
+              if (scoreA !== scoreB) return scoreB - scoreA;
+              return a.multipv - b.multipv;
+            })
             .map((entry) => {
               const parsedFirst = parseUciMove(entry.pv[0]);
               return {
@@ -463,6 +522,20 @@ class StockfishUciClient {
             .filter((l) => Boolean(l.bestFrom && l.bestTo));
 
           const parsedBest = bestMoveToken ? parseUciMove(bestMoveToken) : null;
+          // Keep topLine strictly aligned with Stockfish's reported bestmove when present in MultiPV lines
+          const matchingBestIdx = parsedBest
+            ? sortedLines.findIndex(
+                (l) =>
+                  l.bestFrom === parsedBest.from &&
+                  l.bestTo === parsedBest.to &&
+                  (!parsedBest.promo || l.bestPromo === parsedBest.promo)
+              )
+            : -1;
+          if (matchingBestIdx > 0) {
+            const [matchedLine] = sortedLines.splice(matchingBestIdx, 1);
+            sortedLines.unshift(matchedLine);
+          }
+
           const topLine = sortedLines[0];
 
           if (!topLine && !parsedBest) {
@@ -470,9 +543,9 @@ class StockfishUciClient {
             return;
           }
 
-          const bestFrom = parsedBest?.from || topLine?.bestFrom || '';
-          const bestTo = parsedBest?.to || topLine?.bestTo || '';
-          const bestPromo = parsedBest?.promo || topLine?.bestPromo;
+          const bestFrom = topLine?.bestFrom || parsedBest?.from || '';
+          const bestTo = topLine?.bestTo || parsedBest?.to || '';
+          const bestPromo = topLine?.bestPromo || parsedBest?.promo;
           const pv =
             topLine && topLine.pv.length > 0
               ? topLine.pv
@@ -524,6 +597,10 @@ class StockfishUciClient {
     });
   }
 
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
   dispose(): void {
     this.disposed = true;
     this.activeSearchStop?.();
@@ -547,7 +624,7 @@ class StockfishUciClient {
 let singletonClient: StockfishUciClient | null = null;
 
 function getClient(): StockfishUciClient {
-  if (!singletonClient) {
+  if (!singletonClient || singletonClient.isDisposed()) {
     singletonClient = new StockfishUciClient();
   }
   return singletonClient;

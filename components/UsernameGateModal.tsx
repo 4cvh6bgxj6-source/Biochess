@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import Image from 'next/image';
 import { Bot, LogIn, UserCheck } from 'lucide-react';
-import { BIOCHESS_LOGO } from '@/lib/brand';
+import { BIOCHESS_ICON } from '@/lib/brand';
 import type { UiDictionary } from '@/lib/i18n';
 import { getOfflineUiCopy } from '@/lib/local-chess';
 import type { WorldLocaleOption } from '@/lib/world-languages';
@@ -52,14 +52,15 @@ export function UsernameGateModal({
     <div className="min-h-[calc(100vh-56px)] flex items-center justify-center px-3 sm:px-4 py-6 sm:py-8 bg-[#302E2B]">
       <div className="w-full max-w-md bg-[#262421] border border-[#3C3A36] rounded-lg p-5 sm:p-8 shadow-2xl flex flex-col items-center">
         {/* Large Official BioChess Logo */}
-        <div className="relative w-32 h-32 sm:w-52 sm:h-52 rounded-xl overflow-hidden border border-[#3C3A36] bg-[#0F1419] shadow-lg mb-4 sm:mb-5">
+        <div className="relative w-32 h-32 sm:w-52 sm:h-52 rounded-xl overflow-hidden border border-[#3C3A36] bg-black shadow-lg mb-4 sm:mb-5">
           <Image
-            src={BIOCHESS_LOGO}
+            src={BIOCHESS_ICON}
             alt="BioChess"
             fill
             priority
+            unoptimized
             sizes="(max-width: 640px) 128px, 208px"
-            className="object-cover"
+            className="object-contain"
             referrerPolicy="no-referrer"
           />
         </div>

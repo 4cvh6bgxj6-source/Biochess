@@ -3,6 +3,7 @@
 import { Chess, type Square } from 'chess.js';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -20,6 +21,12 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
+  deleteObject,
+  getDownloadURL,
+  ref as storageRef,
+  uploadBytes,
+} from 'firebase/storage';
+import {
   BOT_DEFINITIONS,
   TIME_CONTROLS,
   type BotId,
@@ -31,6 +38,7 @@ import {
   type GameStatus,
   type PieceColor,
   type PlayerSummary,
+  type PublicProfileStats,
   type RecentMatchSummary,
   type SavedGameReview,
   type SolvedPuzzleRecord,
@@ -46,7 +54,12 @@ import {
   getBotQualityReaction,
 } from './chess-bot';
 import { getLocalizedBotDrawReply } from './bot-dialogue';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  isSafeAvatarDataUrl,
+  isSafeAvatarUrl,
+  type PreparedAvatarAssets,
+} from './avatar';
+import { db, handleFirestoreError, OperationType, storage } from './firebase';
 import { getUiDict, normalizeUiLang, type SupportedUiLang } from './i18n';
 import {
   CHESS_BOARD_THEMES,
@@ -71,6 +84,9 @@ export type SubmitMoveResult =
       captured?: string;
       inCheck: boolean;
       quality: GameMove['quality'];
+      classification?: GameMove['classification'];
+      cpLoss?: number;
+      isDefinitive?: boolean;
     }
   | {
       ok: false;
@@ -653,6 +669,19 @@ export interface GameDocSnapshot {
 function mapUserDocToSummary(data: Record<string, unknown>): PlayerSummary {
   const activeGameId = typeof data.activeGameId === 'string' ? data.activeGameId : '';
   const online = Boolean(data.online);
+  const rawPhotoUrl = typeof data.photoUrl === 'string' ? data.photoUrl : '';
+  const safePhotoUrl = isSafeAvatarUrl(rawPhotoUrl) ? rawPhotoUrl : undefined;
+  const avatarVersion =
+    typeof data.avatarVersion === 'number' && Number.isInteger(data.avatarVersion) && data.avatarVersion >= 0
+      ? data.avatarVersion
+      : undefined;
+  const peakElo =
+    typeof data.peakElo === 'number' && Number.isFinite(data.peakElo) && data.peakElo >= MIN_ELO
+      ? Math.min(10000, Math.round(data.peakElo))
+      : undefined;
+  const createdAtMs = tsToMsStrict(data.createdAt);
+  const usernameChangedAtMs = tsToMsStrict(data.usernameChangedAt);
+
   return {
     uid: String(data.uid || ''),
     username: String(data.username || ''),
@@ -667,6 +696,14 @@ function mapUserDocToSummary(data: Record<string, unknown>): PlayerSummary {
     country: sanitizeCountryCode(data.country),
     boardTheme: sanitizeBoardThemeId(data.boardTheme),
     pieceSet: sanitizePieceSetId(data.pieceSet),
+    photoUrl: safePhotoUrl,
+    avatarVersion,
+    peakElo,
+    createdAtMs: typeof createdAtMs === 'number' && createdAtMs > 0 ? createdAtMs : undefined,
+    usernameChangedAtMs:
+      typeof usernameChangedAtMs === 'number' && usernameChangedAtMs > 0
+        ? usernameChangedAtMs
+        : undefined,
   };
 }
 
@@ -1894,9 +1931,15 @@ export async function submitMoveToFirestore(params: {
           : 0
       );
 
-  let preEvalResult: { quality: GameMove['quality']; cpLoss: number } = {
+  let preEvalResult: {
+    quality: GameMove['quality'];
+    cpLoss: number;
+    classification?: GameMove['classification'];
+    isDefinitive?: boolean;
+  } = {
     quality: 'good',
     cpLoss: 0,
+    isDefinitive: false,
   };
   try {
     preEvalResult = game.isBotGame
@@ -1917,7 +1960,7 @@ export async function submitMoveToFirestore(params: {
           preBaseMovesCount
         );
   } catch {
-    preEvalResult = { quality: 'good', cpLoss: 0 };
+    preEvalResult = { quality: 'good', cpLoss: 0, isDefinitive: false };
   }
 
   const gameRef = doc(db, 'games', game.id);
@@ -2124,7 +2167,7 @@ export async function submitMoveToFirestore(params: {
       let evalResult = preEvalResult;
       if (branchBaseFen !== preBaseFen) {
         try {
-          evalResult = evaluatePlayedMove(
+          const reEval = evaluatePlayedMove(
             branchBaseFen,
             from,
             to,
@@ -2132,8 +2175,14 @@ export async function submitMoveToFirestore(params: {
             undefined,
             baseMovesCount
           );
+          evalResult = {
+            quality: reEval.quality,
+            cpLoss: reEval.cpLoss,
+            classification: reEval.classification,
+            isDefinitive: false,
+          };
         } catch {
-          evalResult = { quality: 'good', cpLoss: 0 };
+          evalResult = { quality: 'good', cpLoss: 0, isDefinitive: false };
         }
       }
 
@@ -2261,6 +2310,13 @@ export async function submitMoveToFirestore(params: {
           captured: txOutcome.captured,
           inCheck: txOutcome.inCheck,
           quality: txOutcome.quality,
+          ...(preEvalResult.classification && preEvalResult.isDefinitive !== false
+            ? {
+                classification: preEvalResult.classification,
+                cpLoss: Math.max(0, Math.round(preEvalResult.cpLoss)),
+                isDefinitive: true,
+              }
+            : { isDefinitive: false }),
         };
       }
       return txOutcome;
@@ -2367,8 +2423,18 @@ export async function runBotTurnInFirestore(params: {
   liveBlackMs: number;
   humanLastMoveMeta?: { quality: GameMove['quality']; captured?: string; inCheck: boolean };
   lang?: string;
+  onMoveClassified?: (payload: {
+    gameId: string;
+    plyIndex: number;
+    from: string;
+    to: string;
+    fenAfter: string;
+    classification: NonNullable<GameMove['classification']>;
+    cpLoss: number;
+    quality: NonNullable<GameMove['quality']>;
+  }) => void;
 }): Promise<boolean> {
-  const { game, uid, liveWhiteMs, liveBlackMs, humanLastMoveMeta, lang } = params;
+  const { game, uid, liveWhiteMs, liveBlackMs, humanLastMoveMeta, lang, onMoveClassified } = params;
   if (game.status !== 'active' || !game.isBotGame || !game.botId || game.botId === 'dummy') {
     return false;
   }
@@ -2405,6 +2471,31 @@ export async function runBotTurnInFirestore(params: {
 
   if (!res.ok) {
     return false;
+  }
+
+  if (onMoveClassified && res.classification && res.isDefinitive !== false) {
+    try {
+      const ch = new Chess(game.fen);
+      const played = ch.move({
+        from: botMove.from,
+        to: botMove.to,
+        ...(botMove.promotion ? { promotion: botMove.promotion } : {}),
+      });
+      if (played) {
+        onMoveClassified({
+          gameId: game.id,
+          plyIndex: game.moves.length,
+          from: played.from,
+          to: played.to,
+          fenAfter: ch.fen(),
+          classification: res.classification,
+          cpLoss: typeof res.cpLoss === 'number' ? Math.max(0, Math.round(res.cpLoss)) : 0,
+          quality: res.quality || 'good',
+        });
+      }
+    } catch {
+      // non-fatal
+    }
   }
 
   if (res.nextStatus === 'checkmate' && game.botId) {
@@ -3444,6 +3535,10 @@ const ALLOWED_USER_DOC_KEYS = new Set([
   'country',
   'boardTheme',
   'pieceSet',
+  'photoUrl',
+  'avatarVersion',
+  'peakElo',
+  'usernameChangedAt',
 ]);
 
 const REQUIRED_USER_DOC_KEYS = [
@@ -3504,6 +3599,26 @@ function isValidUserDocForRules(raw: Record<string, unknown>, uid: string): bool
   if ('pieceSet' in raw && !sanitizePieceSetId(raw.pieceSet)) {
     return false;
   }
+  if (
+    'photoUrl' in raw &&
+    (typeof raw.photoUrl !== 'string' ||
+      raw.photoUrl.length > 512 ||
+      (raw.photoUrl !== '' && !isSafeAvatarUrl(raw.photoUrl)))
+  ) {
+    return false;
+  }
+  if (
+    'avatarVersion' in raw &&
+    (typeof raw.avatarVersion !== 'number' || !Number.isInteger(raw.avatarVersion) || raw.avatarVersion < 0)
+  ) {
+    return false;
+  }
+  if ('peakElo' in raw && !isValidIntInRange(raw.peakElo, MIN_ELO, 10000)) {
+    return false;
+  }
+  if ('usernameChangedAt' in raw && !isFirestoreTimestampLike(raw.usernameChangedAt)) {
+    return false;
+  }
   if (!isFirestoreTimestampLike(raw.createdAt) || !isFirestoreTimestampLike(raw.updatedAt)) {
     return false;
   }
@@ -3553,6 +3668,18 @@ function buildSanitizedUserProfilePayload(raw: Record<string, unknown>, uid: str
   if (cleanBoardTheme) payload.boardTheme = cleanBoardTheme;
   const cleanPieceSet = sanitizePieceSetId(raw.pieceSet);
   if (cleanPieceSet) payload.pieceSet = cleanPieceSet;
+  if (typeof raw.photoUrl === 'string' && (raw.photoUrl === '' || isSafeAvatarUrl(raw.photoUrl))) {
+    payload.photoUrl = raw.photoUrl;
+  }
+  if (typeof raw.avatarVersion === 'number' && Number.isInteger(raw.avatarVersion) && raw.avatarVersion >= 0) {
+    payload.avatarVersion = raw.avatarVersion;
+  }
+  if (typeof raw.peakElo === 'number' && Number.isFinite(raw.peakElo)) {
+    payload.peakElo = Math.max(MIN_ELO, Math.min(10000, Math.round(raw.peakElo)));
+  }
+  if (isFirestoreTimestampLike(raw.usernameChangedAt)) {
+    payload.usernameChangedAt = raw.usernameChangedAt;
+  }
 
   return payload;
 }
@@ -3895,9 +4022,16 @@ async function executeSettleMyEloForGame(
         nextElo = Math.max(MIN_ELO, effectiveCurElo - lossDelta);
       }
 
+      const existingPeak =
+        typeof u.peakElo === 'number' && Number.isFinite(u.peakElo)
+          ? Math.max(MIN_ELO, Math.min(10000, Math.trunc(u.peakElo)))
+          : rawCurElo;
+      const nextPeakElo = Math.max(existingPeak, nextElo);
+
       attemptedUserWrite = true;
       tx.update(userRef, {
         elo: nextElo,
+        peakElo: nextPeakElo,
         wins: nextWins,
         losses: nextLosses,
         draws: nextDraws,
@@ -3996,6 +4130,11 @@ export async function saveGameReviewToFirestore(
           : Date.now()
       )
     ),
+    ...(typeof review?.bestCount === 'number' ? { bestCount: clampCount(review.bestCount) } : {}),
+    ...(typeof review?.excellentCount === 'number'
+      ? { excellentCount: clampCount(review.excellentCount) }
+      : {}),
+    ...(typeof review?.trickyCount === 'number' ? { trickyCount: clampCount(review.trickyCount) } : {}),
   };
 
   try {
@@ -4030,6 +4169,9 @@ export function subscribeMyGameReviews(
           endgameAcc: typeof data.endgameAcc === 'number' ? data.endgameAcc : 0,
           brilliantCount: typeof data.brilliantCount === 'number' ? data.brilliantCount : 0,
           greatCount: typeof data.greatCount === 'number' ? data.greatCount : 0,
+          ...(typeof data.bestCount === 'number' ? { bestCount: data.bestCount } : {}),
+          ...(typeof data.excellentCount === 'number' ? { excellentCount: data.excellentCount } : {}),
+          ...(typeof data.trickyCount === 'number' ? { trickyCount: data.trickyCount } : {}),
           goodCount: typeof data.goodCount === 'number' ? data.goodCount : 0,
           inaccuracyCount: typeof data.inaccuracyCount === 'number' ? data.inaccuracyCount : 0,
           mistakeCount: typeof data.mistakeCount === 'number' ? data.mistakeCount : 0,
@@ -4102,4 +4244,308 @@ export function subscribeMySolvedPuzzles(
     }
   );
 }
+
+// -----------------------------------------------------------------------------
+// Player Profiles: Public Profile, Avatar (Storage + Fallback), Rename, Stats
+// -----------------------------------------------------------------------------
+
+export async function fetchUserProfile(uid: string): Promise<PlayerSummary | null> {
+  if (!uid || !isValidIdStr(uid)) return null;
+  const path = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    return mapUserDocToSummary(snap.data());
+  } catch (error) {
+    console.warn(`[BioChess][Profile] Unable to fetch ${path}:`, error);
+    return null;
+  }
+}
+
+export async function fetchUserAvatarDataUrl(uid: string): Promise<string | null> {
+  if (!uid || !isValidIdStr(uid)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'avatar', 'current'));
+    if (!snap.exists()) return null;
+    const raw = snap.data()?.dataUrl;
+    return typeof raw === 'string' && isSafeAvatarDataUrl(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function uploadUserAvatar(
+  uid: string,
+  assets: PreparedAvatarAssets
+): Promise<{
+  ok: true;
+  mode: 'storage' | 'firestore_fallback';
+  photoUrl: string;
+  avatarVersion: number;
+}> {
+  if (!uid || !isValidIdStr(uid)) {
+    throw new Error('Invalid user id');
+  }
+  const version = Date.now();
+  const userRef = doc(db, 'users', uid);
+
+  // Primary path: Firebase Storage
+  try {
+    const objRef = storageRef(storage, `avatars/${uid}/profile.${assets.storageExt}`);
+    await uploadBytes(objRef, assets.storageBlob, {
+      contentType: assets.storageContentType,
+      cacheControl: 'public, max-age=3600',
+    });
+    const downloadUrl = await getDownloadURL(objRef);
+    if (isSafeAvatarUrl(downloadUrl)) {
+      await updateDoc(userRef, {
+        photoUrl: downloadUrl,
+        avatarVersion: version,
+        updatedAt: serverTimestamp(),
+      });
+      // Clean up any old fallback doc (best effort)
+      deleteDoc(doc(db, 'users', uid, 'avatar', 'current')).catch(() => undefined);
+      return {
+        ok: true,
+        mode: 'storage',
+        photoUrl: downloadUrl,
+        avatarVersion: version,
+      };
+    }
+  } catch (storageErr) {
+    console.warn(
+      '[BioChess][Profile] Firebase Storage upload unavailable, falling back to isolated avatar doc:',
+      storageErr
+    );
+  }
+
+  // Fallback path: isolated publicly readable sub-doc /users/{uid}/avatar/current (<= 85KB)
+  if (!assets.fallbackDataUrl || !isSafeAvatarDataUrl(assets.fallbackDataUrl)) {
+    throw new Error('Avatar fallback image exceeds size limit');
+  }
+  const path = `users/${uid}/avatar/current`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'avatar', 'current'), {
+      uid,
+      dataUrl: assets.fallbackDataUrl,
+      updatedAtMs: version,
+    });
+    await updateDoc(userRef, {
+      photoUrl: '',
+      avatarVersion: version,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ok: true,
+      mode: 'firestore_fallback',
+      photoUrl: '',
+      avatarVersion: version,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeUserAvatar(uid: string): Promise<void> {
+  if (!uid || !isValidIdStr(uid)) return;
+  // Best-effort cleanup of both Storage extensions and isolated fallback doc
+  await Promise.allSettled([
+    deleteObject(storageRef(storage, `avatars/${uid}/profile.webp`)),
+    deleteObject(storageRef(storage, `avatars/${uid}/profile.jpg`)),
+    deleteObject(storageRef(storage, `avatars/${uid}/profile.png`)),
+    deleteDoc(doc(db, 'users', uid, 'avatar', 'current')),
+  ]);
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      photoUrl: '',
+      avatarVersion: 0,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function changeBioChessUsername(
+  uid: string,
+  oldUsername: string,
+  rawNewUsername: string,
+  rawLang = 'it'
+): Promise<
+  | { ok: true; username: string; usernameChangedAtMs: number }
+  | { ok: false; error: string; code?: 'invalid' | 'taken' | 'cooldown' | 'unchanged' | 'permission' }
+> {
+  const isIt = normalizeUiLang(rawLang) === 'it';
+  const t = getFsText(rawLang);
+  const v = validateUsernameInput(rawNewUsername, rawLang);
+  if (!v.ok) return { ok: false, error: v.error, code: 'invalid' };
+
+  const oldKey = oldUsername.trim().toLowerCase();
+  if (v.key === oldKey) {
+    return {
+      ok: false,
+      error: isIt ? 'Il nuovo nome utente è uguale a quello attuale.' : 'New username is the same as the current one.',
+      code: 'unchanged',
+    };
+  }
+
+  // Verify availability & 30-day cooldown before committing
+  try {
+    const [userSnap, newClaimSnap] = await Promise.all([
+      getDocFromServer(doc(db, 'users', uid)).catch(() => getDoc(doc(db, 'users', uid))),
+      getDocFromServer(doc(db, 'usernames', v.key)).catch(() => getDoc(doc(db, 'usernames', v.key))),
+    ]);
+    if (!userSnap.exists()) {
+      return { ok: false, error: isIt ? 'Profilo non trovato.' : 'Profile not found.' };
+    }
+    const uData = userSnap.data();
+    const changedAtMs = tsToMsStrict(uData.usernameChangedAt);
+    const COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
+    if (typeof changedAtMs === 'number' && changedAtMs > 0 && changedAtMs + COOLDOWN_MS > Date.now()) {
+      return {
+        ok: false,
+        error: isIt
+          ? 'Puoi cambiare nome utente una sola volta ogni 30 giorni.'
+          : 'You can only change your username once every 30 days.',
+        code: 'cooldown',
+      };
+    }
+    if (newClaimSnap.exists() && newClaimSnap.data()?.uid !== uid) {
+      return { ok: false, error: t.usernameTaken, code: 'taken' };
+    }
+
+    const oldDocKey =
+      typeof uData.key === 'string' && /^[a-z0-9_]{2,20}$/.test(uData.key) ? uData.key : oldKey;
+
+    const batch = writeBatch(db);
+    if (!newClaimSnap.exists()) {
+      batch.set(doc(db, 'usernames', v.key), {
+        uid,
+        username: v.username,
+        createdAt: serverTimestamp(),
+      });
+    }
+    batch.update(doc(db, 'users', uid), {
+      username: v.username,
+      key: v.key,
+      usernameChangedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (oldDocKey && oldDocKey !== v.key) {
+      batch.delete(doc(db, 'usernames', oldDocKey));
+    }
+    await batch.commit();
+
+    return {
+      ok: true,
+      username: v.username,
+      usernameChangedAtMs: Date.now(),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('permission')) {
+      return {
+        ok: false,
+        error: isIt
+          ? 'Cambio nome bloccato dal server: verifica il limite di 30 giorni o che il nome non sia già in uso.'
+          : 'Username change rejected by server: check the 30-day limit or username availability.',
+        code: 'permission',
+      };
+    }
+    return {
+      ok: false,
+      error: isIt ? 'Impossibile aggiornare il nome utente ora.' : 'Could not update username right now.',
+    };
+  }
+}
+
+export async function syncMyPublicProfileStats(
+  uid: string,
+  stats: PublicProfileStats
+): Promise<void> {
+  if (!uid || !isValidIdStr(uid)) return;
+  const clampInt = (val: number, min: number, max: number) =>
+    Math.max(min, Math.min(max, Math.round(Number.isFinite(val) ? val : min)));
+
+  const safeTitle = (String(stats.academyLevelTitle || 'Livello 1').trim() || 'Livello 1').slice(0, 64);
+  const payload: PublicProfileStats = {
+    uid,
+    peakElo: clampInt(stats.peakElo, MIN_ELO, 10000),
+    reviewsCount: clampInt(stats.reviewsCount, 0, 100000),
+    avgAccuracyPct: clampInt(stats.avgAccuracyPct, 0, 100),
+    openingAcc: clampInt(stats.openingAcc, 0, 100),
+    middlegameAcc: clampInt(stats.middlegameAcc, 0, 100),
+    endgameAcc: clampInt(stats.endgameAcc, 0, 100),
+    brilliantCount: clampInt(stats.brilliantCount, 0, 1000000),
+    greatCount: clampInt(stats.greatCount, 0, 1000000),
+    bestCount: clampInt(stats.bestCount, 0, 1000000),
+    excellentCount: clampInt(stats.excellentCount, 0, 1000000),
+    goodCount: clampInt(stats.goodCount, 0, 1000000),
+    trickyCount: clampInt(stats.trickyCount, 0, 1000000),
+    inaccuracyCount: clampInt(stats.inaccuracyCount, 0, 1000000),
+    mistakeCount: clampInt(stats.mistakeCount, 0, 1000000),
+    blunderCount: clampInt(stats.blunderCount, 0, 1000000),
+    hasSplitQualityCounts: Boolean(stats.hasSplitQualityCounts),
+    puzzlesSolvedCount: clampInt(stats.puzzlesSolvedCount, 0, 10000),
+    puzzlesTotalCount: clampInt(stats.puzzlesTotalCount, 0, 10000),
+    puzzlesFirstTryCount: clampInt(stats.puzzlesFirstTryCount, 0, 10000),
+    puzzlesTotalAttempts: clampInt(stats.puzzlesTotalAttempts, 0, 1000000),
+    academyLevelTitle: safeTitle,
+    academyLevelOrder: clampInt(stats.academyLevelOrder, 1, 10),
+    academyLessonsCompleted: clampInt(stats.academyLessonsCompleted, 0, 1000),
+    academyLessonsTotal: clampInt(stats.academyLessonsTotal, 0, 1000),
+    academyStepsCompleted: clampInt(stats.academyStepsCompleted, 0, 10000),
+    academyStepsTotal: clampInt(stats.academyStepsTotal, 0, 10000),
+    updatedAtMs: Math.max(1, Date.now()),
+  };
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'publicProfile', 'stats'), payload);
+  } catch (err) {
+    console.warn('[BioChess][Profile] Could not sync publicProfile/stats:', err);
+  }
+}
+
+export async function fetchPublicProfileStats(uid: string): Promise<PublicProfileStats | null> {
+  if (!uid || !isValidIdStr(uid)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'publicProfile', 'stats'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      uid: String(d.uid || uid),
+      peakElo: typeof d.peakElo === 'number' ? d.peakElo : MIN_ELO,
+      reviewsCount: typeof d.reviewsCount === 'number' ? d.reviewsCount : 0,
+      avgAccuracyPct: typeof d.avgAccuracyPct === 'number' ? d.avgAccuracyPct : 0,
+      openingAcc: typeof d.openingAcc === 'number' ? d.openingAcc : 0,
+      middlegameAcc: typeof d.middlegameAcc === 'number' ? d.middlegameAcc : 0,
+      endgameAcc: typeof d.endgameAcc === 'number' ? d.endgameAcc : 0,
+      brilliantCount: typeof d.brilliantCount === 'number' ? d.brilliantCount : 0,
+      greatCount: typeof d.greatCount === 'number' ? d.greatCount : 0,
+      bestCount: typeof d.bestCount === 'number' ? d.bestCount : 0,
+      excellentCount: typeof d.excellentCount === 'number' ? d.excellentCount : 0,
+      goodCount: typeof d.goodCount === 'number' ? d.goodCount : 0,
+      trickyCount: typeof d.trickyCount === 'number' ? d.trickyCount : 0,
+      inaccuracyCount: typeof d.inaccuracyCount === 'number' ? d.inaccuracyCount : 0,
+      mistakeCount: typeof d.mistakeCount === 'number' ? d.mistakeCount : 0,
+      blunderCount: typeof d.blunderCount === 'number' ? d.blunderCount : 0,
+      hasSplitQualityCounts: Boolean(d.hasSplitQualityCounts),
+      puzzlesSolvedCount: typeof d.puzzlesSolvedCount === 'number' ? d.puzzlesSolvedCount : 0,
+      puzzlesTotalCount: typeof d.puzzlesTotalCount === 'number' ? d.puzzlesTotalCount : 0,
+      puzzlesFirstTryCount: typeof d.puzzlesFirstTryCount === 'number' ? d.puzzlesFirstTryCount : 0,
+      puzzlesTotalAttempts: typeof d.puzzlesTotalAttempts === 'number' ? d.puzzlesTotalAttempts : 0,
+      academyLevelTitle: typeof d.academyLevelTitle === 'string' ? d.academyLevelTitle : 'Livello 1',
+      academyLevelOrder: typeof d.academyLevelOrder === 'number' ? d.academyLevelOrder : 1,
+      academyLessonsCompleted: typeof d.academyLessonsCompleted === 'number' ? d.academyLessonsCompleted : 0,
+      academyLessonsTotal: typeof d.academyLessonsTotal === 'number' ? d.academyLessonsTotal : 0,
+      academyStepsCompleted: typeof d.academyStepsCompleted === 'number' ? d.academyStepsCompleted : 0,
+      academyStepsTotal: typeof d.academyStepsTotal === 'number' ? d.academyStepsTotal : 0,
+      updatedAtMs: typeof d.updatedAtMs === 'number' ? d.updatedAtMs : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 

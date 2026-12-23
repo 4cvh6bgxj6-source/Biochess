@@ -17,6 +17,7 @@ import {
   FileUp,
   GraduationCap,
   HelpCircle,
+  LayoutGrid,
   Loader2,
   MessageSquare,
   Play,
@@ -32,16 +33,23 @@ import type { GameMove, GameState, MoveQuality, PieceColor, SavedGameReview } fr
 import {
   analysisToSavedReview,
   analyzeFullGameWithEngine,
+  analyzeSinglePositionWithStockfish,
+  answerPositionCoachQuestion,
   evaluateStudentMoveWithStockfish,
+  extractFenCandidate,
   gameStateToParsedInput,
+  generatePositionCoachSummary,
   getMoveVariationOnDemand,
   getMoveVariationWithStockfish,
+  isLikelyFen,
   parsePgnForAnalysis,
   translateOpeningName,
+  validateAndNormalizeFen,
   type AnalyzedMove,
   type CoachMoveClass,
   type FullGameAnalysis,
   type ParsedGameInput,
+  type PositionAnalysisResult,
   type StudentAttemptEvaluation,
 } from '@/lib/game-analyzer';
 import {
@@ -56,10 +64,15 @@ import {
   type CoachNarrativeResponse,
   type LivePositionEvalContext,
 } from '@/lib/coach-engine';
-import { getUiDict, normalizeUiLang, type UiDictionary } from '@/lib/i18n';
+import { getUiDict, normalizeUiLang, translateEndReason, type UiDictionary } from '@/lib/i18n';
 import { soundFX } from '@/lib/sound';
 import { ChessBoard, type BoardArrow, type BoardHighlight } from './ChessBoard';
+import { EvaluationBar } from './EvaluationBar';
 import { getQualityMeta, MoveQualityBadge } from './MoveQualityBadge';
+import { PositionBuilder } from './PositionBuilder';
+import { CustomPositionPlay } from './CustomPositionPlay';
+import { getTerminalEvalFromFen, type EvalBarSnapshot } from '@/lib/eval-bar';
+import { usePositionEvalBar } from '@/hooks/usePositionEvalBar';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -78,6 +91,7 @@ interface CoachChatEntry {
   text: string;
   suggestedReplies?: string[];
   focusPly?: number;
+  streaming?: boolean;
 }
 
 interface VariationPreviewState {
@@ -110,17 +124,8 @@ function formatEvalStr(cpWhite: number, mateIn?: number): string {
   return pawns >= 0 ? `+${pawns.toFixed(1)}` : pawns.toFixed(1);
 }
 
-function evalToWhiteBarPct(cpWhite: number, mateIn?: number): number {
-  if (typeof mateIn === 'number' && mateIn !== 0) {
-    return mateIn > 0 ? 96 : 4;
-  }
-  const clamped = Math.max(-900, Math.min(900, cpWhite));
-  const sigmoid = 1 / (1 + Math.exp(-clamped / 240));
-  return Math.max(5, Math.min(95, Math.round(sigmoid * 100)));
-}
-
 function mapClassToBoardQuality(cls: CoachMoveClass): MoveQuality {
-  if (cls === 'inaccuracy') return 'neutral';
+  if (cls === 'inaccuracy' || cls === 'tricky') return 'neutral';
   if (cls === 'missed_win') return 'mistake';
   if (cls === 'best' || cls === 'excellent' || cls === 'forced') return 'good';
   return cls;
@@ -194,42 +199,139 @@ function uciLineToSanList(fen: string, uciLine: string[]): string[] {
   }
 }
 
+const LIVE_COACH_EVAL_CACHE_MAX = 64;
+const liveCoachEvalCache = new Map<string, LivePositionEvalContext>();
+
+function setLiveCoachEvalCache(fen: string, value: LivePositionEvalContext): void {
+  if (liveCoachEvalCache.size >= LIVE_COACH_EVAL_CACHE_MAX) {
+    const oldest = liveCoachEvalCache.keys().next().value;
+    if (oldest) liveCoachEvalCache.delete(oldest);
+  }
+  liveCoachEvalCache.set(fen, value);
+}
+
+interface KnownCoachEvalSources {
+  focusedMove?: AnalyzedMove | null;
+  boardState?: 'before_move' | 'after_move';
+  positionAnalysis?: {
+    fen: string;
+    bestMoveSan: string;
+    evalWhiteCp: number;
+    mateIn?: number;
+    engineSource?: 'stockfish' | 'fallback';
+    reachedDepth?: number;
+    lines: Array<{
+      san: string;
+      evalWhiteCp: number;
+      mateIn?: number;
+      pvSan: string[];
+    }>;
+  } | null;
+}
+
+function getKnownEvalForFen(
+  targetFen: string,
+  known?: KnownCoachEvalSources
+): LivePositionEvalContext | null {
+  const cached = liveCoachEvalCache.get(targetFen);
+  if (cached) return cached;
+
+  const pos = known?.positionAnalysis;
+  if (pos && pos.fen === targetFen && pos.bestMoveSan) {
+    const ctx: LivePositionEvalContext = {
+      fen: pos.fen,
+      bestMoveSan: pos.bestMoveSan,
+      pvSan: pos.lines[0]?.pvSan || [],
+      evalWhiteCp: pos.evalWhiteCp,
+      mateIn: pos.mateIn,
+      engineSource: pos.engineSource,
+      reachedDepth: pos.reachedDepth,
+      alternatives: pos.lines.slice(0, 3).map((l) => ({
+        san: l.san,
+        evalWhiteCp: l.evalWhiteCp,
+        mateIn: l.mateIn,
+        pvSan: l.pvSan,
+      })),
+    };
+    setLiveCoachEvalCache(targetFen, ctx);
+    return ctx;
+  }
+
+  const fm = known?.focusedMove;
+  if (fm && fm.fenBefore === targetFen && fm.bestMoveSan) {
+    const ctx: LivePositionEvalContext = {
+      fen: fm.fenBefore,
+      bestMoveSan: fm.bestMoveSan,
+      pvSan: fm.bestPvSan.slice(0, 6),
+      evalWhiteCp: fm.evalBeforeWhiteCp,
+      mateIn: fm.mateBefore,
+      engineSource: 'stockfish',
+    };
+    setLiveCoachEvalCache(targetFen, ctx);
+    return ctx;
+  }
+
+  if (fm && fm.fenAfter === targetFen && fm.playedPvSan && fm.playedPvSan.length > 0) {
+    const ctx: LivePositionEvalContext = {
+      fen: fm.fenAfter,
+      bestMoveSan: fm.playedPvSan[0],
+      pvSan: fm.playedPvSan.slice(0, 6),
+      evalWhiteCp: fm.evalAfterWhiteCp,
+      mateIn: fm.mateAfter,
+      engineSource: 'stockfish',
+    };
+    setLiveCoachEvalCache(targetFen, ctx);
+    return ctx;
+  }
+
+  return null;
+}
+
+function isSimpleConceptualQuestion(qLower: string, hasCandidateInQ: boolean): boolean {
+  if (hasCandidateInQ) return false;
+  return (
+    /(?:^|\s)(?:cos['’]è|cos e|cosa è|cosa sono|che cos['’]è|che cosa è|differenza tra|come funzion\w*|regol[ae]|what is|what are|difference between|how does|define|significa|vuol dire)(?=\s|$|[?!.,;:])/i.test(
+      qLower
+    ) && !/(?:^|\s)(?:qui|questa|questo|here|this position|this move|in questa)(?=\s|$|[?!.,;:])/i.test(qLower)
+  );
+}
+
 async function computeLiveCoachStockfishEval(
   fen: string,
   question: string,
-  history: CoachChatEntry[]
+  history: CoachChatEntry[],
+  known?: KnownCoachEvalSources
 ): Promise<LivePositionEvalContext | null> {
   const qLower = question.toLowerCase();
-  const needsLiveEval =
-    qLower.includes('rispost') ||
-    qLower.includes('miglior') ||
-    qLower.includes('alternativ') ||
-    qLower.includes('altra mossa') ||
-    qLower.includes('mossa diversa') ||
-    qLower.includes('cosa succede se') ||
-    qLower.includes('e se gioc') ||
-    qLower.includes('stockfish') ||
-    qLower.includes('perché') ||
-    qLower.includes('perche') ||
-    qLower.includes('scacc') ||
-    qLower.includes('best') ||
-    qLower.includes('reply') ||
-    qLower.includes('what if') ||
-    qLower.includes('improve');
 
-  if (!needsLiveEval) return null;
+  const extractTokens = (txt: string) =>
+    txt.match(
+      /\b(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#]?)\b/g
+    ) || [];
+
+  const qTokens = extractTokens(question);
+  // Skip Stockfish entirely for general conceptual chess questions
+  if (isSimpleConceptualQuestion(qLower, qTokens.length > 0)) {
+    return null;
+  }
+
+  const needsLiveEval =
+    qTokens.length > 0 ||
+    /\b(rispost|miglior|alternativ|altra mossa|mossa diversa|cosa succede|e se|stockfish|scacc|best|reply|what if|improve|minacci|tattic|piano)\b/i.test(
+      qLower
+    );
+
+  // Always check already-available Stockfish data first (0ms wait)
+  const directKnown = getKnownEvalForFen(fen, known);
+  if (!needsLiveEval) {
+    return directKnown;
+  }
 
   try {
     let targetFen = fen;
     const ch = new Chess(fen);
     const legal = ch.moves({ verbose: true });
 
-    const extractTokens = (txt: string) =>
-      txt.match(
-        /\b(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#]?)\b/g
-      ) || [];
-
-    const qTokens = extractTokens(question);
     const recentCoachTokens = history
       .filter((h) => h.role === 'coach')
       .slice(-2)
@@ -248,18 +350,20 @@ async function computeLiveCoachStockfishEval(
     const candidateFromCoach = findLegal(recentCoachTokens);
     const candidate = candidateFromQ || candidateFromCoach;
 
-    // If discussing a legal candidate move (e.g. "Qa5+" or "e se giocassi c3?"), evaluate the position AFTER that move
     if (
       candidate &&
       (candidateFromQ ||
-        qLower.includes('rispost') ||
-        qLower.includes('scacc') ||
-        qLower.includes('reply') ||
-        qLower.includes('check'))
+        /\b(rispost|scacc|reply|check)\b/i.test(qLower))
     ) {
       const sim = new Chess(fen);
       sim.move({ from: candidate.from, to: candidate.to, promotion: candidate.promotion });
       targetFen = sim.fen();
+    }
+
+    // Reuse cached/known Stockfish evaluation if targetFen matches (0ms wait)
+    const knownTarget = getKnownEvalForFen(targetFen, known);
+    if (knownTarget) {
+      return knownTarget;
     }
 
     const evalRes = await Promise.race([
@@ -271,7 +375,7 @@ async function computeLiveCoachStockfishEval(
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 700)),
     ]);
 
-    if (!evalRes || !evalRes.bestFrom || !evalRes.bestTo) return null;
+    if (!evalRes || !evalRes.bestFrom || !evalRes.bestTo) return directKnown;
     const bestPv = uciLineToSanList(targetFen, evalRes.pv);
     const bestMoveSan =
       bestPv[0] ||
@@ -279,7 +383,7 @@ async function computeLiveCoachStockfishEval(
         `${evalRes.bestFrom}${evalRes.bestTo}${evalRes.bestPromo || ''}`,
       ])[0] ||
       '';
-    if (!bestMoveSan) return null;
+    if (!bestMoveSan) return directKnown;
 
     const alternatives = evalRes.lines
       .slice(0, 2)
@@ -302,7 +406,7 @@ async function computeLiveCoachStockfishEval(
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-    return {
+    const result: LivePositionEvalContext = {
       fen: targetFen,
       bestMoveSan,
       pvSan: bestPv,
@@ -312,9 +416,97 @@ async function computeLiveCoachStockfishEval(
       reachedDepth: evalRes.reachedDepth,
       alternatives,
     };
+    setLiveCoachEvalCache(targetFen, result);
+    return result;
   } catch {
-    return null;
+    return directKnown;
   }
+}
+
+async function streamCoachChatRequest(params: {
+  payload: Record<string, unknown>;
+  signal: AbortSignal;
+  onDelta: (accumulatedText: string) => void;
+}): Promise<{ ok: boolean; text: string }> {
+  const res = await fetch('/api/coach-chat', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    signal: params.signal,
+    body: JSON.stringify({ ...params.payload, stream: true }),
+  });
+
+  if (!res.ok) {
+    return { ok: false, text: '' };
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('text/event-stream') || !res.body) {
+    const data = (await res.json()) as { ok?: boolean; message?: string };
+    if (data.ok && typeof data.message === 'string' && data.message.trim()) {
+      const text = data.message.trim();
+      params.onDelta(text);
+      return { ok: true, text };
+    }
+    return { ok: false, text: '' };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulated = '';
+
+  const parseChunk = (chunk: string): { done?: boolean; ok?: boolean; text?: string } | null => {
+    for (const rawLine of chunk.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      const rawJson = line.slice(5).trim();
+      if (!rawJson) continue;
+      let parsed: { type?: string; text?: string };
+      try {
+        parsed = JSON.parse(rawJson) as { type?: string; text?: string };
+      } catch {
+        continue;
+      }
+      if (parsed.type === 'delta' && typeof parsed.text === 'string' && parsed.text) {
+        accumulated += parsed.text;
+        params.onDelta(accumulated);
+      } else if (parsed.type === 'done' && typeof parsed.text === 'string' && parsed.text.trim()) {
+        accumulated = parsed.text.trim();
+        params.onDelta(accumulated);
+        return { done: true, ok: true, text: accumulated };
+      } else if (parsed.type === 'fallback') {
+        return { done: true, ok: false, text: '' };
+      }
+    }
+    return null;
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split(/\r?\n\r?\n/);
+    buffer = chunks.pop() || '';
+    for (const chunk of chunks) {
+      const outcome = parseChunk(chunk);
+      if (outcome?.done) {
+        return { ok: Boolean(outcome.ok), text: outcome.text || '' };
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    const outcome = parseChunk(buffer);
+    if (outcome?.done) {
+      return { ok: Boolean(outcome.ok), text: outcome.text || '' };
+    }
+  }
+
+  const trimmed = accumulated.trim();
+  return trimmed ? { ok: true, text: trimmed } : { ok: false, text: '' };
 }
 
 export function CoachReviewStudio({
@@ -358,6 +550,13 @@ export function CoachReviewStudio({
   const [showImportPanel, setShowImportPanel] = useState<boolean>(
     !initialGame && !initialPgn
   );
+  const [showPositionBuilder, setShowPositionBuilder] = useState<boolean>(false);
+  const [builderInitialFen, setBuilderInitialFen] = useState<string>(START_FEN);
+  const [playPositionFen, setPlayPositionFen] = useState<string | null>(null);
+  const [positionAnalysis, setPositionAnalysis] = useState<PositionAnalysisResult | null>(null);
+  const [positionVariation, setPositionVariation] = useState<{ lineIndex: number; stepIndex: number } | null>(null);
+  const [positionTab, setPositionTab] = useState<'coach' | 'lines'>('coach');
+  const [analyzingMode, setAnalyzingMode] = useState<'pgn' | 'fen'>('pgn');
 
   const [analyzing, setAnalyzing] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
@@ -380,12 +579,14 @@ export function CoachReviewStudio({
   const [chatEntries, setChatEntries] = useState<CoachChatEntry[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [isCoachThinking, setIsCoachThinking] = useState(false);
+  const [streamingEntryId, setStreamingEntryId] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const activeRunIdRef = useRef<number>(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const chatFetchAbortRef = useRef<AbortController | null>(null);
   const lastParsedInputRef = useRef<ParsedGameInput | null>(null);
+  const lastPositionFenRef = useRef<string | null>(null);
   const autoLaunchedKeyRef = useRef<string>('');
   const onSaveReviewRef = useRef(onSaveReview);
 
@@ -500,6 +701,12 @@ export function CoachReviewStudio({
 
       const runId = ++activeRunIdRef.current;
       setShowImportPanel(false);
+      setShowPositionBuilder(false);
+      setPlayPositionFen(null);
+      setAnalyzingMode('pgn');
+      setPositionAnalysis(null);
+      setPositionVariation(null);
+      lastPositionFenRef.current = null;
       setAnalyzing(true);
       setProgress({ done: 0, total: parsed.rawMoves.length });
       setAnalysis(null);
@@ -529,7 +736,9 @@ export function CoachReviewStudio({
         setAnalysis(result);
         setAnalyzing(false);
 
-        onSaveReviewRef.current(analysisToSavedReview(result));
+        if (!result.initialFen || result.initialFen === START_FEN) {
+          onSaveReviewRef.current(analysisToSavedReview(result));
+        }
 
         const debrief = generateOpeningDebrief(result, myElo, lang);
         applyCoachResponse(result, debrief);
@@ -541,6 +750,84 @@ export function CoachReviewStudio({
       }
     },
     [applyCoachResponse, myElo, lang, dict.coachAnalysisError, depthPreset]
+  );
+
+  const runPositionAnalysisPipeline = useCallback(
+    async (rawFen: string, overridePreset?: StockfishDepthPreset) => {
+      const check = validateAndNormalizeFen(rawFen, lang);
+      if (!check.ok) {
+        setPgnError(check.error);
+        setShowPositionBuilder(false);
+        setShowImportPanel(true);
+        return;
+      }
+
+      const presetToUse = overridePreset || depthPreset;
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      lastPositionFenRef.current = check.fen;
+      lastParsedInputRef.current = null;
+
+      const runId = ++activeRunIdRef.current;
+      setPgnError(null);
+      setShowImportPanel(false);
+      setShowPositionBuilder(false);
+      setPlayPositionFen(null);
+      setAnalyzingMode('fen');
+      setAnalysis(null);
+      setPositionAnalysis(null);
+      setPositionVariation(null);
+      setAnalyzing(true);
+      setProgress({ done: 0, total: 1 });
+      setChatEntries([]);
+      setIsCoachThinking(false);
+      setIsEvaluatingQuizMove(false);
+      setVariation(null);
+      setLastStudentAttempt(null);
+      setQuizTargetPly(-1);
+      setUserArrows([]);
+      setUserHighlights([]);
+      setShowBestArrow(true);
+      setFlipped(check.turn === 'b');
+      setPositionTab('coach');
+
+      try {
+        const res = await analyzeSinglePositionWithStockfish(check.fen, {
+          preset: presetToUse,
+          signal: controller.signal,
+          lang,
+        });
+        if (activeRunIdRef.current !== runId || controller.signal.aborted) return;
+
+        if (!res.ok) {
+          setAnalyzing(false);
+          setPgnError(res.error);
+          setShowImportPanel(true);
+          return;
+        }
+
+        setPositionAnalysis(res.analysis);
+        setProgress({ done: 1, total: 1 });
+        setAnalyzing(false);
+
+        const opening = generatePositionCoachSummary(res.analysis, lang);
+        setChatEntries([
+          {
+            id: `coach_${Date.now()}_init`,
+            role: 'coach',
+            text: opening.message,
+            suggestedReplies: opening.suggestedReplies,
+          },
+        ]);
+      } catch (err: unknown) {
+        if (activeRunIdRef.current !== runId || controller.signal.aborted) return;
+        setAnalyzing(false);
+        setPgnError(err instanceof Error ? err.message : dict.coachAnalysisError);
+        setShowImportPanel(true);
+      }
+    },
+    [depthPreset, dict.coachAnalysisError, lang]
   );
 
   useEffect(() => {
@@ -569,6 +856,16 @@ export function CoachReviewStudio({
     if (initialPgn && initialPgn.pgn.trim()) {
       const key = `pgn:${initialPgn.id || initialPgn.pgn.slice(0, 48)}:${initialPgn.playerColor}`;
       if (autoLaunchedKeyRef.current === key) return;
+
+      if (isLikelyFen(initialPgn.pgn)) {
+        const timer = setTimeout(() => {
+          if (autoLaunchedKeyRef.current === key) return;
+          autoLaunchedKeyRef.current = key;
+          void runPositionAnalysisPipeline(initialPgn.pgn);
+        }, 0);
+        return () => clearTimeout(timer);
+      }
+
       let res: ReturnType<typeof parsePgnForAnalysis>;
       try {
         res = parsePgnForAnalysis(initialPgn.pgn, initialPgn.playerColor, myUsername, lang);
@@ -598,11 +895,31 @@ export function CoachReviewStudio({
       }, 0);
       return () => clearTimeout(timer);
     }
-  }, [initialGame, initialPgn, myUsername, lang, dict.coachInvalidPgnError, dict.coachReadGameError, runAnalysisPipeline]);
+  }, [
+    initialGame,
+    initialPgn,
+    myUsername,
+    lang,
+    dict.coachInvalidPgnError,
+    dict.coachReadGameError,
+    runAnalysisPipeline,
+    runPositionAnalysisPipeline,
+  ]);
 
   function handleAnalyzePgnSubmit(e?: React.FormEvent) {
     if (e) e.preventDefault();
     setPgnError(null);
+    const trimmed = pgnDraft.trim();
+    if (isLikelyFen(trimmed)) {
+      const fenCheck = validateAndNormalizeFen(trimmed, lang);
+      if (!fenCheck.ok) {
+        setPgnError(fenCheck.error);
+        return;
+      }
+      void runPositionAnalysisPipeline(fenCheck.fen);
+      return;
+    }
+
     const res = parsePgnForAnalysis(pgnDraft, pgnColor, myUsername, lang);
     if (!res.ok) {
       setPgnError(res.error);
@@ -637,9 +954,195 @@ export function CoachReviewStudio({
 
   function handleSelectDepthPreset(nextPreset: StockfishDepthPreset) {
     setDepthPreset(nextPreset);
+    if (positionAnalysis && !analyzing && lastPositionFenRef.current) {
+      void runPositionAnalysisPipeline(lastPositionFenRef.current, nextPreset);
+      return;
+    }
     if (analysis && !analyzing && lastParsedInputRef.current) {
       void runAnalysisPipeline(lastParsedInputRef.current, nextPreset);
     }
+  }
+
+  function handleOpenPositionBuilder(preloadFen?: string) {
+    setPgnError(null);
+    const extracted = preloadFen ? extractFenCandidate(preloadFen) || preloadFen : undefined;
+    setBuilderInitialFen(extracted || positionAnalysis?.fen || START_FEN);
+    setPlayPositionFen(null);
+    setShowImportPanel(false);
+    setShowPositionBuilder(true);
+  }
+
+  async function handleSendPositionChat(rawText: string) {
+    if (!positionAnalysis) return;
+    const clean = rawText.trim();
+    if (!clean) return;
+    setChatInput('');
+    chatFetchAbortRef.current?.abort();
+
+    const studentEntry: CoachChatEntry = {
+      id: `student_${Date.now()}`,
+      role: 'student',
+      text: clean,
+    };
+    const nextHistory = [...chatEntries.filter((e) => !e.streaming || e.text.trim()), studentEntry];
+    setChatEntries(nextHistory);
+
+    const historySlice = nextHistory.slice(-10).map((h) => ({
+      role: h.role,
+      text: h.text,
+    }));
+
+    const activeVarLine =
+      positionVariation && positionAnalysis.lines[positionVariation.lineIndex]
+        ? positionAnalysis.lines[positionVariation.lineIndex]
+        : null;
+    const activeFen = activeVarLine
+      ? activeVarLine.fens[positionVariation!.stepIndex] || positionAnalysis.fen
+      : positionAnalysis.fen;
+    const variationCtx = activeVarLine
+      ? {
+          label: `${isIt ? 'Linea' : 'Line'} #${activeVarLine.multipv}: ${activeVarLine.san}`,
+          sans: activeVarLine.pvSan,
+          stepIndex: positionVariation!.stepIndex,
+        }
+      : null;
+
+    const runIdAtSend = activeRunIdRef.current;
+    const coachEntryId = `coach_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const fetchController = new AbortController();
+    chatFetchAbortRef.current = fetchController;
+    const fetchTimer = window.setTimeout(() => fetchController.abort(), 24000);
+    setIsCoachThinking(true);
+    setStreamingEntryId(null);
+
+    let livePositionEval: LivePositionEvalContext | null = null;
+    let streamedAny = false;
+    try {
+      livePositionEval = await computeLiveCoachStockfishEval(
+        activeFen,
+        clean,
+        chatEntries,
+        { positionAnalysis }
+      );
+      if (activeRunIdRef.current !== runIdAtSend || fetchController.signal.aborted) return;
+
+      const streamRes = await streamCoachChatRequest({
+        signal: fetchController.signal,
+        payload: {
+          question: clean,
+          lang,
+          playerElo: myElo,
+          boardState: 'after_move',
+          currentFen: activeFen,
+          isQuizActive: false,
+          engineInfo: {
+            engineSource: positionAnalysis.engineSource,
+            analysisDepth: positionAnalysis.reachedDepth || STOCKFISH_PRESETS[depthPreset].depth,
+          },
+          playerProfileStats,
+          analysisSummary: {
+            whiteUsername: isIt ? 'Bianco' : 'White',
+            blackUsername: isIt ? 'Nero' : 'Black',
+            playerColor: positionAnalysis.turn,
+            openingEco: 'FEN',
+            openingName: isIt ? 'Analisi posizione (FEN)' : 'Position analysis (FEN)',
+            resultLabel: positionAnalysis.status.endReason || '*',
+            whiteAccuracy: 0,
+            blackAccuracy: 0,
+            whiteMistakes: 0,
+            whiteBlunders: 0,
+            blackMistakes: 0,
+            blackBlunders: 0,
+          },
+          focusedMove: null,
+          recentMoves: [],
+          allMovesCompact: '',
+          keyMoments: [],
+          chatHistory: historySlice,
+          livePositionEval,
+          variationContext: variationCtx,
+        },
+        onDelta: (text) => {
+          if (activeRunIdRef.current !== runIdAtSend || fetchController.signal.aborted) return;
+          if (!streamedAny) {
+            streamedAny = true;
+            setStreamingEntryId(coachEntryId);
+            setChatEntries((prev) => [
+              ...prev,
+              {
+                id: coachEntryId,
+                role: 'coach',
+                text,
+                streaming: true,
+              },
+            ]);
+          } else {
+            setChatEntries((prev) =>
+              prev.map((entry) => (entry.id === coachEntryId ? { ...entry, text } : entry))
+            );
+          }
+        },
+      });
+
+      if (activeRunIdRef.current !== runIdAtSend || fetchController.signal.aborted) return;
+
+      if (streamRes.ok && streamRes.text) {
+        setChatEntries((prev) =>
+          prev.map((entry) =>
+            entry.id === coachEntryId
+              ? {
+                  ...entry,
+                  text: streamRes.text,
+                  streaming: false,
+                  suggestedReplies: isIt
+                    ? ['Quali sono le alternative?', 'Quali sono le minacce e le tattiche?']
+                    : ['What are the alternatives?', 'What are the threats and tactics?'],
+                }
+              : entry
+          )
+        );
+        return;
+      }
+    } catch {
+      if (fetchController.signal.aborted && chatFetchAbortRef.current !== fetchController) {
+        return;
+      }
+      // Deterministic grounded fallback below
+    } finally {
+      window.clearTimeout(fetchTimer);
+      if (streamedAny) {
+        setChatEntries((prev) =>
+          prev.map((entry) =>
+            entry.id === coachEntryId && entry.streaming ? { ...entry, streaming: false } : entry
+          )
+        );
+      }
+      if (chatFetchAbortRef.current === fetchController) {
+        chatFetchAbortRef.current = null;
+        if (activeRunIdRef.current === runIdAtSend) {
+          setIsCoachThinking(false);
+          setStreamingEntryId(null);
+        }
+      }
+    }
+
+    if (activeRunIdRef.current !== runIdAtSend || streamedAny) return;
+    const reply = answerPositionCoachQuestion({
+      question: clean,
+      position: positionAnalysis,
+      lang,
+      chatHistory: historySlice,
+      liveEval: livePositionEval,
+    });
+    setChatEntries((prev) => [
+      ...prev,
+      {
+        id: coachEntryId,
+        role: 'coach',
+        text: reply.message,
+        suggestedReplies: reply.suggestedReplies,
+      },
+    ]);
   }
 
   const focusedMove: AnalyzedMove | null = useMemo(() => {
@@ -650,19 +1153,28 @@ export function CoachReviewStudio({
   const allMovesCompact = useMemo(() => {
     if (!analysis || analysis.moves.length === 0) return '';
     const tokens: string[] = [];
-    for (let i = 0; i < analysis.moves.length; i += 2) {
-      const w = analysis.moves[i];
-      const b = analysis.moves[i + 1];
-      const pair = b
-        ? `${w.moveNumber}. ${w.san}${w.cpLoss >= 80 ? `[${w.classification}]` : ''} ${b.san}${b.cpLoss >= 80 ? `[${b.classification}]` : ''}`
-        : `${w.moveNumber}. ${w.san}${w.cpLoss >= 80 ? `[${w.classification}]` : ''}`;
-      tokens.push(pair);
+    for (let i = 0; i < analysis.moves.length; i++) {
+      const m = analysis.moves[i];
+      const tag = m.cpLoss >= 80 ? `[${m.classification}]` : '';
+      if (m.color === 'w') {
+        const next = analysis.moves[i + 1];
+        if (next && next.color === 'b' && next.moveNumber === m.moveNumber) {
+          const bTag = next.cpLoss >= 80 ? `[${next.classification}]` : '';
+          tokens.push(`${m.moveNumber}. ${m.san}${tag} ${next.san}${bTag}`);
+          i += 1;
+        } else {
+          tokens.push(`${m.moveNumber}. ${m.san}${tag}`);
+        }
+      } else {
+        tokens.push(`${m.moveNumber}... ${m.san}${tag}`);
+      }
     }
     return tokens.join(' ').slice(0, 1400);
   }, [analysis]);
 
   const gameMovesForBoard: GameMove[] | undefined = useMemo(() => {
     if (!analysis || variation || lastStudentAttempt) return undefined;
+    if (analysis.initialFen && analysis.initialFen !== START_FEN) return undefined;
     return analysis.moves.map((m) => ({
       san: m.san,
       from: m.from,
@@ -672,6 +1184,7 @@ export function CoachReviewStudio({
       captured: m.captured,
       promotion: m.promotion,
       quality: mapClassToBoardQuality(m.classification),
+      classification: m.classification,
       cpLoss: m.cpLoss,
       timestamp: analysis.analyzedAtMs,
     }));
@@ -773,7 +1286,7 @@ export function CoachReviewStudio({
 
     if (!analysis || !focusedMove) {
       return {
-        fen: START_FEN,
+        fen: analysis?.initialFen || START_FEN,
         activeMoveCount: 0,
         lastMove: null,
         arrows: [] as BoardArrow[],
@@ -918,22 +1431,73 @@ export function CoachReviewStudio({
     [boardView.arrows, arrowMode]
   );
 
-  const evalSnapshot = useMemo(() => {
-    if (!focusedMove) return { label: '0.0', whitePct: 50 };
+  const activePosVariationFen = useMemo(() => {
+    if (!positionAnalysis || !positionVariation) return '';
+    const line = positionAnalysis.lines[positionVariation.lineIndex];
+    if (!line) return '';
+    return line.fens[positionVariation.stepIndex] || '';
+  }, [positionAnalysis, positionVariation]);
+
+  const variationLiveFen = variation ? boardView.fen : activePosVariationFen;
+  const variationEvalSnapshot = usePositionEvalBar(variationLiveFen, {
+    enabled: Boolean(variationLiveFen),
+    depth: 11,
+    movetimeMs: 300,
+    debounceMs: 90,
+  });
+
+  const evalSnapshot = useMemo<EvalBarSnapshot>(() => {
+    // 1. Live variation preview always reflects the stepped board FEN
+    if (variation) {
+      return variationEvalSnapshot;
+    }
+
+    // 2. Instant terminal checkmate / draw detection for the displayed FEN
+    const terminal = getTerminalEvalFromFen(boardView.fen);
+    if (terminal) {
+      return terminal;
+    }
+
+    // 3. Quiz student move attempt
     if (lastStudentAttempt) {
       return {
-        label: formatEvalStr(lastStudentAttempt.evalWhiteCp, lastStudentAttempt.mateIn),
-        whitePct: evalToWhiteBarPct(lastStudentAttempt.evalWhiteCp, lastStudentAttempt.mateIn),
+        scoreCpWhite: lastStudentAttempt.evalWhiteCp,
+        mateIn: lastStudentAttempt.mateIn,
+        engineSource: 'stockfish',
+        depth: analysis?.analysisDepth,
       };
     }
+
+    // 4. Starting position / no focused move
+    if (!focusedMove) {
+      return {
+        scoreCpWhite: 0,
+        engineSource: analysis?.engineSource,
+        depth: analysis?.analysisDepth,
+      };
+    }
+
+    // 5. Main game review move (strictly synchronized with before_move vs after_move)
     const isBefore = boardState === 'before_move' || quizTargetPly === focusedMove.ply;
     const cp = isBefore ? focusedMove.evalBeforeWhiteCp : focusedMove.evalAfterWhiteCp;
     const mate = isBefore ? focusedMove.mateBefore : focusedMove.mateAfter;
     return {
-      label: formatEvalStr(cp, mate),
-      whitePct: evalToWhiteBarPct(cp, mate),
+      scoreCpWhite: cp,
+      mateIn: mate,
+      engineSource: analysis?.engineSource,
+      depth: analysis?.analysisDepth,
     };
-  }, [focusedMove, boardState, quizTargetPly, lastStudentAttempt]);
+  }, [
+    analysis?.analysisDepth,
+    analysis?.engineSource,
+    boardState,
+    boardView.fen,
+    focusedMove,
+    lastStudentAttempt,
+    quizTargetPly,
+    variation,
+    variationEvalSnapshot,
+  ]);
 
   const isQuizActive = Boolean(
     analysis &&
@@ -1054,20 +1618,21 @@ export function CoachReviewStudio({
   }
 
   async function handleSendChat(rawText: string) {
-    if (!analysis || isCoachThinking) return;
+    if (!analysis) return;
     const clean = rawText.trim();
     if (!clean) return;
     setChatInput('');
+    chatFetchAbortRef.current?.abort();
 
     const studentEntry: CoachChatEntry = {
       id: `student_${Date.now()}`,
       role: 'student',
       text: clean,
     };
-    const nextHistory = [...chatEntries, studentEntry];
+    const nextHistory = [...chatEntries.filter((e) => !e.streaming || e.text.trim()), studentEntry];
     setChatEntries(nextHistory);
 
-    const historySlice = nextHistory.slice(-8).map((h) => ({
+    const historySlice = nextHistory.slice(-10).map((h) => ({
       role: h.role,
       text: h.text,
     }));
@@ -1140,15 +1705,23 @@ export function CoachReviewStudio({
     }
 
     const runIdAtSend = activeRunIdRef.current;
+    const coachEntryId = `coach_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const fetchController = new AbortController();
+    chatFetchAbortRef.current = fetchController;
+    const fetchTimer = window.setTimeout(() => fetchController.abort(), 24000);
     setIsCoachThinking(true);
+    setStreamingEntryId(null);
+
     let livePositionEval: LivePositionEvalContext | null = null;
+    let streamedAny = false;
     try {
       livePositionEval = await computeLiveCoachStockfishEval(
         boardView.fen,
         clean,
-        chatEntries
+        chatEntries,
+        { focusedMove, boardState }
       );
-      if (activeRunIdRef.current !== runIdAtSend) return;
+      if (activeRunIdRef.current !== runIdAtSend || fetchController.signal.aborted) return;
 
       const windowStart = Math.max(0, focusedPly - 8);
       const windowEnd = Math.min(analysis.moves.length, focusedPly + 5);
@@ -1163,116 +1736,139 @@ export function CoachReviewStudio({
       const myStats = analysis.playerColor === 'w' ? analysis.whiteStats : analysis.blackStats;
       const oppStats = analysis.playerColor === 'w' ? analysis.blackStats : analysis.whiteStats;
 
-      chatFetchAbortRef.current?.abort();
-      const fetchController = new AbortController();
-      chatFetchAbortRef.current = fetchController;
-      const fetchTimer = window.setTimeout(() => fetchController.abort(), 17500);
-      let res: Response;
-      try {
-        res = await fetch('/api/coach-chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: fetchController.signal,
-          body: JSON.stringify({
-            question: clean,
-            lang,
-            playerElo: myElo,
-            boardState,
-            currentFen: boardView.fen,
-            isQuizActive,
-            engineInfo: {
-              engineSource: analysis.engineSource || 'stockfish',
-              analysisDepth: analysis.analysisDepth || STOCKFISH_PRESETS[depthPreset].depth,
-            },
-            playerProfileStats,
-            analysisSummary: {
-              whiteUsername: analysis.whiteUsername,
-              blackUsername: analysis.blackUsername,
-              playerColor: analysis.playerColor,
-              openingEco: analysis.openingEco,
-              openingName: translateOpeningName(analysis.openingName, lang),
-              resultLabel: analysis.resultLabel,
-              whiteAccuracy: analysis.whiteStats.accuracyPct,
-              blackAccuracy: analysis.blackStats.accuracyPct,
-              whiteMistakes: analysis.playerColor === 'w' ? myStats.mistake : oppStats.mistake,
-              whiteBlunders: analysis.playerColor === 'w' ? myStats.blunder : oppStats.blunder,
-              blackMistakes: analysis.playerColor === 'b' ? myStats.mistake : oppStats.mistake,
-              blackBlunders: analysis.playerColor === 'b' ? myStats.blunder : oppStats.blunder,
-              playerOpeningAcc: myStats.openingAcc,
-              playerMiddlegameAcc: myStats.middlegameAcc,
-              playerEndgameAcc: myStats.endgameAcc,
-            },
-            focusedMove: focusedMove
+      const streamRes = await streamCoachChatRequest({
+        signal: fetchController.signal,
+        payload: {
+          question: clean,
+          lang,
+          playerElo: myElo,
+          boardState,
+          currentFen: boardView.fen,
+          pgn: analysis.pgn ? analysis.pgn.slice(0, 1200) : undefined,
+          isQuizActive,
+          engineInfo: {
+            engineSource: analysis.engineSource || 'stockfish',
+            analysisDepth: analysis.analysisDepth || STOCKFISH_PRESETS[depthPreset].depth,
+          },
+          playerProfileStats,
+          analysisSummary: {
+            whiteUsername: analysis.whiteUsername,
+            blackUsername: analysis.blackUsername,
+            playerColor: analysis.playerColor,
+            openingEco: analysis.openingEco,
+            openingName: translateOpeningName(analysis.openingName, lang),
+            resultLabel: analysis.resultLabel,
+            whiteAccuracy: analysis.whiteStats.accuracyPct,
+            blackAccuracy: analysis.blackStats.accuracyPct,
+            whiteMistakes: analysis.playerColor === 'w' ? myStats.mistake : oppStats.mistake,
+            whiteBlunders: analysis.playerColor === 'w' ? myStats.blunder : oppStats.blunder,
+            blackMistakes: analysis.playerColor === 'b' ? myStats.mistake : oppStats.mistake,
+            blackBlunders: analysis.playerColor === 'b' ? myStats.blunder : oppStats.blunder,
+            playerOpeningAcc: myStats.openingAcc,
+            playerMiddlegameAcc: myStats.middlegameAcc,
+            playerEndgameAcc: myStats.endgameAcc,
+          },
+          focusedMove: focusedMove
+            ? {
+                ply: focusedMove.ply,
+                moveNumber: focusedMove.moveNumber,
+                color: focusedMove.color,
+                san: focusedMove.san,
+                bestMoveSan: focusedMove.bestMoveSan,
+                classification: focusedMove.classification,
+                cpLoss: focusedMove.cpLoss,
+                evalBeforeWhiteCp: focusedMove.evalBeforeWhiteCp,
+                evalAfterWhiteCp: focusedMove.evalAfterWhiteCp,
+                mateBefore: focusedMove.mateBefore,
+                mateAfter: focusedMove.mateAfter,
+                bestPvSan: focusedMove.bestPvSan.slice(0, 6),
+                playedPvSan: focusedMove.playedPvSan.slice(0, 5),
+                tacticalNote: focusedMove.tacticalNote,
+              }
+            : null,
+          recentMoves,
+          allMovesCompact,
+          keyMoments: analysis.decisiveMoments.slice(0, 10).map((m) => ({
+            ply: m.ply,
+            moveNumber: m.moveNumber,
+            color: m.color,
+            san: m.san,
+            bestMoveSan: m.bestMoveSan,
+            classification: m.classification,
+            cpLoss: m.cpLoss,
+          })),
+          chatHistory: historySlice,
+          livePositionEval,
+          variationContext: variationCtx,
+        },
+        onDelta: (text) => {
+          if (activeRunIdRef.current !== runIdAtSend || fetchController.signal.aborted) return;
+          if (!streamedAny) {
+            streamedAny = true;
+            setStreamingEntryId(coachEntryId);
+            setChatEntries((prev) => [
+              ...prev,
+              {
+                id: coachEntryId,
+                role: 'coach',
+                text,
+                focusPly: focusedMove?.ply,
+                streaming: true,
+              },
+            ]);
+          } else {
+            setChatEntries((prev) =>
+              prev.map((entry) => (entry.id === coachEntryId ? { ...entry, text } : entry))
+            );
+          }
+        },
+      });
+
+      if (activeRunIdRef.current !== runIdAtSend || fetchController.signal.aborted) return;
+
+      if (streamRes.ok && streamRes.text) {
+        setChatEntries((prev) =>
+          prev.map((entry) =>
+            entry.id === coachEntryId
               ? {
-                  ply: focusedMove.ply,
-                  moveNumber: focusedMove.moveNumber,
-                  color: focusedMove.color,
-                  san: focusedMove.san,
-                  bestMoveSan: focusedMove.bestMoveSan,
-                  classification: focusedMove.classification,
-                  cpLoss: focusedMove.cpLoss,
-                  evalBeforeWhiteCp: focusedMove.evalBeforeWhiteCp,
-                  evalAfterWhiteCp: focusedMove.evalAfterWhiteCp,
-                  mateBefore: focusedMove.mateBefore,
-                  mateAfter: focusedMove.mateAfter,
-                  bestPvSan: focusedMove.bestPvSan.slice(0, 6),
-                  playedPvSan: focusedMove.playedPvSan.slice(0, 5),
-                  tacticalNote: focusedMove.tacticalNote,
+                  ...entry,
+                  text: streamRes.text,
+                  streaming: false,
+                  suggestedReplies: [
+                    dict.coachNextDecisiveChip,
+                    dict.coachStrengthsWeaknessesChip,
+                  ],
+                  focusPly: focusedMove?.ply,
                 }
-              : null,
-            recentMoves,
-            allMovesCompact,
-            keyMoments: analysis.decisiveMoments.slice(0, 10).map((m) => ({
-              ply: m.ply,
-              moveNumber: m.moveNumber,
-              color: m.color,
-              san: m.san,
-              bestMoveSan: m.bestMoveSan,
-              classification: m.classification,
-              cpLoss: m.cpLoss,
-            })),
-            chatHistory: historySlice,
-            livePositionEval,
-            variationContext: variationCtx,
-          }),
-        });
-      } finally {
-        window.clearTimeout(fetchTimer);
-        if (chatFetchAbortRef.current === fetchController) {
-          chatFetchAbortRef.current = null;
-        }
-      }
-
-      if (activeRunIdRef.current !== runIdAtSend) return;
-
-      if (res.ok) {
-        const data = (await res.json()) as { ok?: boolean; message?: string };
-        if (data.ok && typeof data.message === 'string' && data.message.trim()) {
-          setChatEntries((prev) => [
-            ...prev,
-            {
-              id: `coach_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-              role: 'coach',
-              text: data.message!.trim(),
-              suggestedReplies: [
-                dict.coachNextDecisiveChip,
-                dict.coachStrengthsWeaknessesChip,
-              ],
-              focusPly: focusedMove?.ply,
-            },
-          ]);
-          return;
-        }
+              : entry
+          )
+        );
+        return;
       }
     } catch {
+      if (fetchController.signal.aborted && chatFetchAbortRef.current !== fetchController) {
+        return;
+      }
       // Fallback handled cleanly below
     } finally {
-      if (activeRunIdRef.current === runIdAtSend) {
-        setIsCoachThinking(false);
+      window.clearTimeout(fetchTimer);
+      if (streamedAny) {
+        setChatEntries((prev) =>
+          prev.map((entry) =>
+            entry.id === coachEntryId && entry.streaming ? { ...entry, streaming: false } : entry
+          )
+        );
+      }
+      if (chatFetchAbortRef.current === fetchController) {
+        chatFetchAbortRef.current = null;
+        if (activeRunIdRef.current === runIdAtSend) {
+          setIsCoachThinking(false);
+          setStreamingEntryId(null);
+        }
       }
     }
 
-    if (activeRunIdRef.current !== runIdAtSend) return;
+    if (activeRunIdRef.current !== runIdAtSend || streamedAny) return;
     const reply = handleDeterministicCoachQuestion({
       question: clean,
       analysis,
@@ -1328,15 +1924,20 @@ export function CoachReviewStudio({
 
   const movePairs = useMemo(() => {
     if (!analysis) return [];
-    const pairs: Array<{ moveNumber: number; white?: AnalyzedMove; black?: AnalyzedMove }> = [];
-    for (let i = 0; i < analysis.moves.length; i += 2) {
-      pairs.push({
-        moveNumber: Math.floor(i / 2) + 1,
-        white: analysis.moves[i],
-        black: analysis.moves[i + 1],
-      });
+    const byNum = new Map<
+      number,
+      { moveNumber: number; white?: AnalyzedMove; black?: AnalyzedMove }
+    >();
+    for (const m of analysis.moves) {
+      let row = byNum.get(m.moveNumber);
+      if (!row) {
+        row = { moveNumber: m.moveNumber };
+        byNum.set(m.moveNumber, row);
+      }
+      if (m.color === 'w') row.white = m;
+      else row.black = m;
     }
-    return pairs;
+    return Array.from(byNum.values()).sort((a, b) => a.moveNumber - b.moveNumber);
   }, [analysis]);
 
   const orientation: PieceColor = analysis
@@ -1352,19 +1953,66 @@ export function CoachReviewStudio({
   const topColor: PieceColor = orientation === 'w' ? 'b' : 'w';
   const bottomColor: PieceColor = orientation;
 
-  // Render Import / PGN Launcher View
+  // Render Interactive Position Builder
+  if (showPositionBuilder && !analyzing) {
+    return (
+      <PositionBuilder
+        initialFen={builderInitialFen}
+        lang={lang}
+        isAnalyzing={analyzing}
+        onAnalyzeFen={(fen) => void runPositionAnalysisPipeline(fen)}
+        onPlayFen={(fen) => {
+          setPgnError(null);
+          setShowImportPanel(false);
+          setShowPositionBuilder(false);
+          setPlayPositionFen(fen);
+        }}
+        onCancel={() => {
+          setShowPositionBuilder(false);
+          if (!positionAnalysis && !analysis) {
+            setShowImportPanel(true);
+          }
+        }}
+      />
+    );
+  }
+
+  // Render Real Interactive Play Mode from a Built/Imported FEN
+  if (playPositionFen && !analyzing && !showPositionBuilder && !showImportPanel) {
+    return (
+      <CustomPositionPlay
+        key={playPositionFen}
+        initialFen={playPositionFen}
+        lang={lang}
+        onFinishAndReview={(parsed) => void runAnalysisPipeline(parsed)}
+        onAnalyzeInitialFen={(fen) => void runPositionAnalysisPipeline(fen)}
+        onEditPosition={(fen) => handleOpenPositionBuilder(fen)}
+        onBackToLobby={() => {
+          setPlayPositionFen(null);
+          onBackToLobby();
+        }}
+      />
+    );
+  }
+
+  // Render Import / PGN & FEN Launcher View
   if (showImportPanel && !analyzing) {
+    const draftTrimmed = pgnDraft.trim();
+    const detectedDraftFen = draftTrimmed.length > 0 && isLikelyFen(draftTrimmed);
+
     return (
       <div className="max-w-[1160px] mx-auto px-4 sm:px-6 py-6 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={analysis ? () => setShowImportPanel(false) : onBackToLobby}
+              onClick={
+                analysis || positionAnalysis ? () => setShowImportPanel(false) : onBackToLobby
+              }
               className="px-3.5 py-2 min-h-[40px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>{analysis ? dict.coachBackToReview : dict.lobby}</span>
+              <span>{analysis || positionAnalysis ? dict.coachBackToReview : dict.lobby}</span>
             </button>
             <div>
               <h1 className="text-xl font-extrabold text-white flex items-center gap-2">
@@ -1377,24 +2025,55 @@ export function CoachReviewStudio({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onRequestOpenStats}
-            className="px-4 py-2 min-h-[40px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <TrendingUp className="w-3.5 h-3.5 text-[#81B64C]" />
-            <span>{dict.coachPersonalStats}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleOpenPositionBuilder(detectedDraftFen ? draftTrimmed : undefined)}
+              className="px-4 py-2 min-h-[40px] rounded bg-[#3A4A2B] hover:bg-[#465A33] border border-[#81B64C]/70 text-xs font-extrabold text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <LayoutGrid className="w-3.5 h-3.5 text-[#A9DC76]" />
+              <span>{isIt ? 'COSTRUISCI POSIZIONE' : 'BUILD POSITION'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRequestOpenStats}
+              className="px-4 py-2 min-h-[40px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <TrendingUp className="w-3.5 h-3.5 text-[#81B64C]" />
+              <span>{dict.coachPersonalStats}</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left: PGN Import Form */}
+          {/* Left: PGN / FEN Import Form */}
           <form
             onSubmit={handleAnalyzePgnSubmit}
             className="lg:col-span-7 bg-[#262421] border border-[#3C3A36] rounded-md p-5 space-y-4"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-extrabold text-white">{dict.coachImportPgnTitle}</h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-extrabold text-white">
+                  {isIt ? 'Importa PGN o FEN' : dict.coachImportPgnTitle}
+                </h2>
+                {draftTrimmed.length > 0 && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                      detectedDraftFen
+                        ? 'bg-[#2C3A47] border-[#5C8BB0]/60 text-[#A8D1F0]'
+                        : 'bg-[#2F3A26] border-[#81B64C]/50 text-[#A9DC76]'
+                    }`}
+                  >
+                    {detectedDraftFen
+                      ? isIt
+                        ? 'FEN · singola posizione'
+                        : 'FEN · single position'
+                      : isIt
+                        ? 'PGN · partita completa'
+                        : 'PGN · full game'}
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1413,7 +2092,7 @@ export function CoachReviewStudio({
                   <span>{dict.coachFilePgn}</span>
                   <input
                     type="file"
-                    accept=".pgn,.txt"
+                    accept=".pgn,.txt,.fen"
                     onChange={handleUploadPgnFile}
                     className="hidden"
                   />
@@ -1421,11 +2100,24 @@ export function CoachReviewStudio({
               </div>
             </div>
 
+            <p className="text-[11px] text-[#9E9D9A]">
+              {isIt
+                ? 'Incolla un PGN completo per analizzare tutte le mosse della partita, oppure una FEN per analizzare una singola posizione con Stockfish 19.'
+                : 'Paste a full PGN to analyze every move of a game, or paste a FEN string to analyze a single position with Stockfish 19.'}
+            </p>
+
             <textarea
               value={pgnDraft}
-              onChange={(e) => setPgnDraft(e.target.value)}
+              onChange={(e) => {
+                setPgnDraft(e.target.value);
+                if (pgnError) setPgnError(null);
+              }}
               rows={9}
-              placeholder={dict.coachPgnPlaceholder}
+              placeholder={
+                isIt
+                  ? 'Incolla un PGN completo (es. 1. e4 e5 2. Nf3 Nc6...) oppure una FEN (es. r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3)'
+                  : dict.coachPgnPlaceholder
+              }
               className="w-full rounded bg-[#21201D] border border-[#3C3A36] focus:border-[#81B64C] outline-none p-3 text-xs font-mono-tabular text-[#F3F3F2] placeholder:text-[#787672]"
             />
 
@@ -1489,7 +2181,13 @@ export function CoachReviewStudio({
                 className="px-5 py-2.5 min-h-[42px] rounded bg-[#81B64C] hover:bg-[#95C85E] text-[#142009] text-xs font-extrabold border-b-2 border-[#5D8A32] inline-flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 <GraduationCap className="w-4 h-4" />
-                <span>{dict.coachStartReviewBtn}</span>
+                <span>
+                  {detectedDraftFen
+                    ? isIt
+                      ? 'Analizza Posizione'
+                      : 'Analyze Position'
+                    : dict.coachStartReviewBtn}
+                </span>
               </button>
             </div>
           </form>
@@ -1547,6 +2245,571 @@ export function CoachReviewStudio({
     );
   }
 
+  // Single-Position (FEN) Coach Studio View
+  if (!analyzing && positionAnalysis && !analysis) {
+    const activeLine =
+      positionVariation && positionAnalysis.lines[positionVariation.lineIndex]
+        ? positionAnalysis.lines[positionVariation.lineIndex]
+        : null;
+    const displayFen = activeLine
+      ? activeLine.fens[positionVariation!.stepIndex] || positionAnalysis.fen
+      : positionAnalysis.fen;
+    const lastMeta =
+      activeLine && positionVariation && positionVariation.stepIndex > 0
+        ? activeLine.movesMeta[positionVariation.stepIndex - 1]
+        : null;
+
+    const posArrows: BoardArrow[] = [];
+    if (showBestArrow) {
+      if (activeLine && positionVariation) {
+        const cur =
+          positionVariation.stepIndex > 0
+            ? activeLine.movesMeta[positionVariation.stepIndex - 1]
+            : activeLine.movesMeta[0];
+        if (cur) posArrows.push({ from: cur.from, to: cur.to, color: 'green' });
+        const nxt =
+          positionVariation.stepIndex > 0 && positionVariation.stepIndex < activeLine.movesMeta.length
+            ? activeLine.movesMeta[positionVariation.stepIndex]
+            : null;
+        if (nxt && (!cur || nxt.from !== cur.from || nxt.to !== cur.to)) {
+          posArrows.push({ from: nxt.from, to: nxt.to, color: 'blue' });
+        }
+      } else if (positionAnalysis.bestFrom && positionAnalysis.bestTo) {
+        posArrows.push({
+          from: positionAnalysis.bestFrom,
+          to: positionAnalysis.bestTo,
+          color: 'green',
+        });
+        const firstLineReply = positionAnalysis.lines[0]?.movesMeta[1];
+        if (
+          firstLineReply &&
+          (firstLineReply.from !== positionAnalysis.bestFrom ||
+            firstLineReply.to !== positionAnalysis.bestTo)
+        ) {
+          posArrows.push({
+            from: firstLineReply.from,
+            to: firstLineReply.to,
+            color: 'blue',
+          });
+        }
+      }
+    }
+
+    const posTerminalSnapshot = getTerminalEvalFromFen(displayFen);
+    const posEvalSnapshot: EvalBarSnapshot = activeLine && positionVariation && positionVariation.stepIndex > 0
+      ? variationEvalSnapshot
+      : posTerminalSnapshot
+        ? posTerminalSnapshot
+        : positionAnalysis.status.isTerminal
+          ? {
+              scoreCpWhite: positionAnalysis.status.isDraw
+                ? 0
+                : positionAnalysis.status.winnerColor === 'w'
+                  ? 30000
+                  : -30000,
+              isTerminal: true,
+              terminalLabel: positionAnalysis.status.isDraw
+                ? '½-½'
+                : positionAnalysis.status.winnerColor === 'w'
+                  ? '1-0'
+                  : '0-1',
+              engineSource: positionAnalysis.engineSource,
+              depth: positionAnalysis.reachedDepth,
+            }
+          : {
+              scoreCpWhite: positionAnalysis.evalWhiteCp,
+              mateIn: positionAnalysis.mateIn,
+              engineSource: positionAnalysis.engineSource,
+              depth: positionAnalysis.reachedDepth,
+            };
+    const posOrientation: PieceColor = flipped ? 'b' : 'w';
+    const turnLabel =
+      positionAnalysis.turn === 'w'
+        ? isIt
+          ? 'Bianco'
+          : 'White'
+        : isIt
+          ? 'Nero'
+          : 'Black';
+
+    return (
+      <div className="max-w-[1220px] mx-auto px-4 sm:px-6 py-4 sm:py-5">
+        {/* Top Navigation Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={onBackToLobby}
+              className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{dict.lobby}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPgnError(null);
+                setShowImportPanel(false);
+                setShowPositionBuilder(false);
+                setPlayPositionFen(positionAnalysis.fen);
+              }}
+              className="px-3 py-1.5 min-h-[36px] rounded bg-[#81B64C] hover:bg-[#95C85E] text-[#142009] text-xs font-extrabold border-b-2 border-[#5D8A32] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>{isIt ? 'GIOCA' : 'PLAY'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenPositionBuilder(positionAnalysis.fen)}
+              className="px-3 py-1.5 min-h-[36px] rounded bg-[#3A4A2B] hover:bg-[#465A33] border border-[#81B64C]/70 text-xs font-extrabold text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <LayoutGrid className="w-3.5 h-3.5 text-[#A9DC76]" />
+              <span>{isIt ? 'COSTRUISCI POSIZIONE' : 'EDIT POSITION'}</span>
+            </button>
+            <span className="text-xs text-[#9E9D9A] font-medium pl-1 truncate">
+              {isIt ? `FEN · Muove il ${turnLabel}` : `FEN · ${turnLabel} to move`}
+              {positionAnalysis.status.endReason
+                ? ` · ${positionAnalysis.status.endReason}`
+                : ''}
+              {' · '}
+              <span className="text-[#BABABA] tabular-nums">
+                {positionAnalysis.engineSource === 'stockfish'
+                  ? `Stockfish 19 d${positionAnalysis.reachedDepth || STOCKFISH_PRESETS[depthPreset].depth}`
+                  : `Search d${positionAnalysis.reachedDepth || 4}`}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-0.5 bg-[#21201D] p-0.5 rounded border border-[#3C3A36]">
+              <Cpu className="w-3.5 h-3.5 text-[#81B64C] ml-1.5 mr-1 shrink-0" />
+              {(['fast', 'balanced', 'deep'] as StockfishDepthPreset[]).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => handleSelectDepthPreset(preset)}
+                  title={depthLabels[preset].label}
+                  className={`px-2 py-1 rounded text-[11px] font-bold transition-colors whitespace-nowrap ${
+                    depthPreset === preset
+                      ? 'bg-[#81B64C] text-[#17210D]'
+                      : 'text-[#BABABA] hover:text-white'
+                  }`}
+                >
+                  {depthLabels[preset].short}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowImportPanel(true)}
+              className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#81B64C]" />
+              <span>{isIt ? 'Importa PGN / FEN' : dict.coachImportPgnBtn}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* LEFT: Eval Bar + Board + Controls */}
+          <div className="lg:col-span-7 flex flex-col items-center">
+            <div className="w-full max-w-[640px] flex flex-col">
+              {/* Top Player Row aligned over board */}
+              <div className="pl-[32px] sm:pl-[40px] flex items-center justify-between py-1.5 pr-1 text-xs">
+                <span className="font-bold text-[#DAD9D7]">
+                  {posOrientation === 'w'
+                    ? isIt
+                      ? 'Nero'
+                      : 'Black'
+                    : isIt
+                      ? 'Bianco'
+                      : 'White'}
+                </span>
+                <span className="text-[11px] font-mono-tabular text-[#9E9D9A]">
+                  {positionAnalysis.castling !== '-'
+                    ? `${isIt ? 'Arrocco' : 'Castling'}: ${positionAnalysis.castling}`
+                    : ''}
+                  {positionAnalysis.enPassant !== '-'
+                    ? ` · EP: ${positionAnalysis.enPassant}`
+                    : ''}
+                </span>
+              </div>
+
+              {/* Flush Eval Bar + Board Row */}
+              <div className="flex items-stretch gap-1.5 sm:gap-2">
+                <EvaluationBar snapshot={posEvalSnapshot} lang={lang} />
+                <div className="flex-1 min-w-0">
+                  <ChessBoard
+                    fen={displayFen}
+                    orientation={posOrientation}
+                    canInteract={false}
+                    playerColor={null}
+                    lastMove={lastMeta ? { from: lastMeta.from, to: lastMeta.to } : null}
+                    arrows={[...posArrows, ...userArrows]}
+                    highlights={userHighlights}
+                    arrowMode={arrowMode}
+                    onArrowsChange={handleBoardArrowsChange}
+                    onHighlightsChange={setUserHighlights}
+                    lang={lang}
+                    onMove={() => {}}
+                  />
+                </div>
+              </div>
+
+              {/* Bottom Player Row aligned under board */}
+              <div className="pl-[32px] sm:pl-[40px] flex items-center justify-between py-1.5 pr-1 text-xs">
+                <span className="font-bold text-white inline-flex items-center gap-2">
+                  <span>
+                    {posOrientation === 'w'
+                      ? isIt
+                        ? 'Bianco'
+                        : 'White'
+                      : isIt
+                        ? 'Nero'
+                        : 'Black'}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-[#2F3A26] border border-[#81B64C]/50 text-[10px] font-bold text-[#A9DC76]">
+                    {isIt ? `Muove: ${turnLabel}` : `Turn: ${turnLabel}`}
+                  </span>
+                </span>
+                <span className="text-[11px] font-mono-tabular text-[#9E9D9A]">
+                  {isIt
+                    ? `Mossa ${positionAnalysis.fullmove} · 50m: ${positionAnalysis.halfmove}`
+                    : `Move ${positionAnalysis.fullmove} · 50m: ${positionAnalysis.halfmove}`}
+                </span>
+              </div>
+            </div>
+
+            {/* Playback & Controls Bar */}
+            <div className="w-full max-w-[632px] mt-2 flex flex-wrap items-center justify-between gap-2 bg-[#262421] border border-[#3C3A36] rounded px-3 py-2">
+              {activeLine && positionVariation ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-1 text-xs text-[#DAD9D7] min-w-0">
+                    <span className="font-bold text-[#A9DC76] mr-1">
+                      #{activeLine.multipv}
+                    </span>
+                    {activeLine.pvSan.slice(0, 7).map((s, idx) => (
+                      <button
+                        key={`${s}-${idx}`}
+                        type="button"
+                        onClick={() =>
+                          setPositionVariation({
+                            lineIndex: positionVariation.lineIndex,
+                            stepIndex: idx + 1,
+                          })
+                        }
+                        className={`px-1.5 py-0.5 rounded font-mono-tabular ${
+                          positionVariation.stepIndex === idx + 1
+                            ? 'bg-[#81B64C] text-[#142009] font-bold'
+                            : 'hover:bg-[#3C3A36]'
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPositionVariation((prev) =>
+                          prev ? { ...prev, stepIndex: Math.max(0, prev.stepIndex - 1) } : null
+                        )
+                      }
+                      disabled={positionVariation.stepIndex === 0}
+                      className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPositionVariation((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                stepIndex: Math.min(activeLine.pvSan.length, prev.stepIndex + 1),
+                              }
+                            : null
+                        )
+                      }
+                      disabled={positionVariation.stepIndex >= activeLine.pvSan.length}
+                      className="p-1.5 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36] disabled:opacity-30"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPositionVariation(null)}
+                      className="px-2 py-1 rounded bg-[#3C3A36] hover:bg-[#4B4843] text-[11px] font-bold text-white"
+                    >
+                      {dict.coachExitVariation}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setFlipped((f) => !f)}
+                      aria-label={dict.flipBoard}
+                      className="p-2 rounded text-[#BABABA] hover:text-white hover:bg-[#3C3A36]"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowBestArrow((s) => !s)}
+                      className={`px-2.5 py-1.5 rounded text-[11px] font-bold border inline-flex items-center gap-1 ${
+                        showBestArrow
+                          ? 'bg-[#2F3A26] border-[#81B64C]/60 text-[#A9DC76]'
+                          : 'bg-[#21201D] border-[#3C3A36] text-[#BABABA]'
+                      }`}
+                    >
+                      {showBestArrow ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      <span>{dict.coachEngineArrowsBtn}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setArrowMode((a) => !a)}
+                      className={`px-2.5 py-1.5 rounded text-[11px] font-bold border inline-flex items-center gap-1 ${
+                        arrowMode
+                          ? 'bg-[#3A4A2B] border-[#81B64C] text-white'
+                          : 'bg-[#21201D] border-[#3C3A36] text-[#BABABA]'
+                      }`}
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                      <span>{isIt ? 'Frecce' : 'Arrows'}</span>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPositionBuilder(positionAnalysis.fen)}
+                    className="px-2.5 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#DAD9D7]"
+                  >
+                    {isIt ? 'Modifica posizione' : 'Edit position'}
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* Read-only FEN strip */}
+            <div className="w-full max-w-[632px] mt-2 bg-[#21201D] border border-[#3C3A36] rounded px-3 py-2 text-[11px] font-mono-tabular text-[#BABABA] break-all">
+              <span className="text-[#81B64C] font-bold mr-2">FEN</span>
+              {displayFen}
+            </div>
+          </div>
+
+          {/* RIGHT: Coach AI Chat & Top 3 Stockfish Lines */}
+          <div className="lg:col-span-5 bg-[#262421] border border-[#3C3A36] rounded-md flex flex-col h-[640px] lg:h-[680px] overflow-hidden">
+            <div className="grid grid-cols-2 bg-[#21201D] border-b border-[#3C3A36] text-xs font-extrabold">
+              <button
+                type="button"
+                onClick={() => setPositionTab('coach')}
+                className={`py-3 px-2 inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+                  positionTab === 'coach'
+                    ? 'border-[#81B64C] text-white bg-[#262421]'
+                    : 'border-transparent text-[#9E9D9A] hover:text-white'
+                }`}
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>Coach AI</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPositionTab('lines')}
+                className={`py-3 px-2 inline-flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+                  positionTab === 'lines'
+                    ? 'border-[#81B64C] text-white bg-[#262421]'
+                    : 'border-transparent text-[#9E9D9A] hover:text-white'
+                }`}
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>
+                  {isIt ? `Linee Stockfish (${positionAnalysis.lines.length})` : `Stockfish Lines (${positionAnalysis.lines.length})`}
+                </span>
+              </button>
+            </div>
+
+            {positionTab === 'coach' ? (
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+                  {chatEntries.map((entry) => (
+                    <motion.div
+                      key={entry.id}
+                      initial={{ opacity: 0, y: 4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.14 }}
+                      className={`flex flex-col ${
+                        entry.role === 'student' ? 'items-end' : 'items-start'
+                      }`}
+                    >
+                      <div
+                        className={`max-w-[92%] rounded-lg px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-line ${
+                          entry.role === 'student'
+                            ? 'bg-[#364D22] border border-[#81B64C]/45 text-[#F4F9EE] font-semibold'
+                            : 'bg-[#21201D] border border-[#3C3A36] text-[#EAE9E7]'
+                        }`}
+                      >
+                        {entry.role === 'coach' && (
+                          <div className="flex items-center gap-1.5 mb-1.5 text-[11px] font-bold text-[#9FD668]">
+                            <GraduationCap className="w-3.5 h-3.5" />
+                            <span>Coach</span>
+                          </div>
+                        )}
+                        {entry.role === 'coach'
+                          ? renderFormattedCoachText(entry.text)
+                          : entry.text}
+                        {entry.streaming && (
+                          <span
+                            aria-hidden="true"
+                            className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-[#81B64C]/80 animate-pulse motion-reduce:animate-none"
+                          />
+                        )}
+                      </div>
+
+                      {entry.role === 'coach' &&
+                        entry.suggestedReplies &&
+                        entry.suggestedReplies.length > 0 &&
+                        entry.id === chatEntries[chatEntries.length - 1]?.id &&
+                        !isCoachThinking && (
+                          <div className="flex flex-wrap gap-1.5 mt-2">
+                            {entry.suggestedReplies.map((reply) => (
+                              <button
+                                key={reply}
+                                type="button"
+                                onClick={() => void handleSendPositionChat(reply)}
+                                className="px-3 py-1.5 rounded-md bg-[#302E2B] hover:bg-[#3C3A36] border border-[#45433E] text-[11px] font-semibold text-[#E2E1DF] text-left"
+                              >
+                                {reply}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                    </motion.div>
+                  ))}
+                  {isCoachThinking && !streamingEntryId && (
+                    <div className="flex items-start">
+                      <div className="rounded-lg px-3.5 py-2.5 text-xs bg-[#21201D] border border-[#3C3A36] text-[#BABABA] inline-flex items-center gap-2.5">
+                        <Loader2 className="w-3.5 h-3.5 text-[#81B64C] animate-spin" />
+                        <span>{dict.coachThinking}</span>
+                      </div>
+                    </div>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSendPositionChat(chatInput);
+                  }}
+                  className="p-2.5 bg-[#21201D] border-t border-[#3C3A36] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder={
+                      isIt
+                        ? 'Fai una domanda su questa posizione...'
+                        : 'Ask a question about this position...'
+                    }
+                    className="flex-1 min-h-[44px] bg-[#302E2B] border border-[#3C3A36] focus:border-[#81B64C] outline-none rounded-md px-3.5 py-2 text-xs text-white placeholder:text-[#888580]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!chatInput.trim()}
+                    className="min-h-[44px] min-w-[44px] px-3.5 py-2 rounded-md bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-40 text-[#142009] inline-flex items-center justify-center transition-colors"
+                    aria-label={dict.coachSendAria}
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+                {positionAnalysis.status.isTerminal ? (
+                  <div className="p-4 rounded bg-[#21201D] border border-[#3C3A36] text-xs text-[#DAD9D7]">
+                    {positionAnalysis.status.endReason}
+                  </div>
+                ) : positionAnalysis.lines.length === 0 ? (
+                  <div className="p-4 rounded bg-[#21201D] border border-[#3C3A36] text-xs text-[#9E9D9A]">
+                    {isIt ? 'Nessuna variante disponibile.' : 'No variations available.'}
+                  </div>
+                ) : (
+                  positionAnalysis.lines.map((line, lIdx) => (
+                    <div
+                      key={`${line.san}-${lIdx}`}
+                      className={`p-3 rounded border space-y-2 ${
+                        positionVariation?.lineIndex === lIdx
+                          ? 'bg-[#2F3A26]/60 border-[#81B64C]/70'
+                          : 'bg-[#21201D] border-[#3C3A36]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-white">
+                          #{line.multipv} · {line.san}
+                        </span>
+                        <span className="text-xs font-mono-tabular font-extrabold text-[#A9DC76]">
+                          {formatEvalStr(line.evalWhiteCp, line.mateIn)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {line.pvSan.map((s, stepIdx) => (
+                          <button
+                            key={`${s}-${stepIdx}`}
+                            type="button"
+                            onClick={() =>
+                              setPositionVariation({ lineIndex: lIdx, stepIndex: stepIdx + 1 })
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[11px] font-mono-tabular ${
+                              positionVariation?.lineIndex === lIdx &&
+                              positionVariation.stepIndex === stepIdx + 1
+                                ? 'bg-[#81B64C] text-[#142009] font-bold'
+                                : 'bg-[#302E2B] hover:bg-[#3C3A36] text-[#DAD9D7]'
+                            }`}
+                          >
+                            {s}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setPositionVariation({ lineIndex: lIdx, stepIndex: 1 })}
+                          className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#DAD9D7] inline-flex items-center gap-1"
+                        >
+                          <Play className="w-3 h-3 text-[#81B64C]" />
+                          <span>{isIt ? 'Esplora' : 'Explore'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPositionTab('coach');
+                            void handleSendPositionChat(
+                              isIt
+                                ? `Spiegami la linea ${line.san} (${line.pvSan.slice(0, 5).join(' ')})`
+                                : `Explain the line ${line.san} (${line.pvSan.slice(0, 5).join(' ')})`
+                            );
+                          }}
+                          className="px-2.5 py-1 rounded bg-[#302E2B] hover:bg-[#3C3A36] text-[11px] font-bold text-[#A9DC76]"
+                        >
+                          {isIt ? 'Chiedi al Coach' : 'Ask Coach'}
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Analyzing Splash
   if (analyzing || !analysis) {
     const pct =
@@ -1559,24 +2822,34 @@ export function CoachReviewStudio({
           </div>
           <div>
             <h2 className="text-base font-extrabold text-white">
-              {dict.coachAnalyzingTitle}
+              {analyzingMode === 'fen'
+                ? isIt
+                  ? 'Analisi della posizione in corso...'
+                  : 'Analyzing position...'
+                : dict.coachAnalyzingTitle}
             </h2>
             <p className="text-xs text-[#9E9D9A] mt-1">
-              {dict.coachAnalyzingDesc} · Stockfish {depthLabels[depthPreset].label}
+              {analyzingMode === 'fen'
+                ? isIt
+                  ? `Stockfish 19 · ${depthLabels[depthPreset].label}`
+                  : `Stockfish 19 · ${depthLabels[depthPreset].label}`
+                : `${dict.coachAnalyzingDesc} · Stockfish ${depthLabels[depthPreset].label}`}
             </p>
           </div>
           <div className="w-full h-2.5 bg-[#21201D] rounded overflow-hidden border border-[#3C3A36]">
             <div
               className="h-full bg-[#81B64C] transition-all duration-150"
-              style={{ width: `${pct}%` }}
+              style={{ width: `${analyzingMode === 'fen' ? 60 : pct}%` }}
             />
           </div>
-          <p className="text-xs font-mono-tabular tabular-nums text-[#BABABA]">
-            {dict.coachMoveProgress
-              .replace('{done}', String(progress.done))
-              .replace('{total}', String(progress.total || '?'))
-              .replace('{pct}', String(pct))}
-          </p>
+          {analyzingMode === 'pgn' && (
+            <p className="text-xs font-mono-tabular tabular-nums text-[#BABABA]">
+              {dict.coachMoveProgress
+                .replace('{done}', String(progress.done))
+                .replace('{total}', String(progress.total || '?'))
+                .replace('{pct}', String(pct))}
+            </p>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -1614,6 +2887,7 @@ export function CoachReviewStudio({
     { cls: 'best', wVal: analysis.whiteStats.best, bVal: analysis.blackStats.best },
     { cls: 'excellent', wVal: analysis.whiteStats.excellent, bVal: analysis.blackStats.excellent },
     { cls: 'good', wVal: analysis.whiteStats.good, bVal: analysis.blackStats.good },
+    { cls: 'tricky', wVal: analysis.whiteStats.tricky, bVal: analysis.blackStats.tricky },
     { cls: 'book', wVal: analysis.whiteStats.book, bVal: analysis.blackStats.book },
     ...(analysis.whiteStats.forced > 0 || analysis.blackStats.forced > 0
       ? [{ cls: 'forced' as CoachMoveClass, wVal: analysis.whiteStats.forced, bVal: analysis.blackStats.forced }]
@@ -1650,6 +2924,7 @@ export function CoachReviewStudio({
           )}
           <span className="text-xs text-[#9E9D9A] font-medium pl-1 truncate">
             {analysis.openingEco} · {translateOpeningName(analysis.openingName, lang)} · {analysis.resultLabel}
+            {analysis.endReason ? ` (${translateEndReason(analysis.endReason, lang)})` : ''}
             {' · '}
             <span className="text-[#BABABA] tabular-nums">
               {analysis.engineSource === 'stockfish'
@@ -1682,11 +2957,20 @@ export function CoachReviewStudio({
 
           <button
             type="button"
+            onClick={() => handleOpenPositionBuilder(focusedMove?.fenAfter || focusedMove?.fenBefore || START_FEN)}
+            className="px-3 py-1.5 min-h-[36px] rounded bg-[#3A4A2B] hover:bg-[#465A33] border border-[#81B64C]/70 text-xs font-extrabold text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <LayoutGrid className="w-3.5 h-3.5 text-[#A9DC76]" />
+            <span>{isIt ? 'COSTRUISCI POSIZIONE' : 'BUILD POSITION'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowImportPanel(true)}
             className="px-3 py-1.5 min-h-[36px] rounded bg-[#262421] hover:bg-[#3C3A36] border border-[#3C3A36] text-xs font-bold text-[#DAD9D7] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Upload className="w-3.5 h-3.5 text-[#81B64C]" />
-            <span>{dict.coachImportPgnBtn}</span>
+            <span>{isIt ? 'Importa PGN / FEN' : dict.coachImportPgnBtn}</span>
           </button>
           <button
             type="button"
@@ -1702,93 +2986,64 @@ export function CoachReviewStudio({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* LEFT COLUMN: Eval Bar + Board + Controls */}
         <div className="lg:col-span-7 flex flex-col items-center">
-          <div className="w-full max-w-[632px] flex items-stretch gap-2.5">
-            {/* Vertical Engine Eval Bar */}
-            <div className="w-6 shrink-0 flex flex-col justify-between bg-[#1B1917] border border-[#3C3A36] rounded overflow-hidden my-9 relative">
-              <div
-                className="w-full bg-[#F3F3F2] transition-all duration-300"
-                style={{
-                  height: `${
-                    orientation === 'w' ? 100 - evalSnapshot.whitePct : evalSnapshot.whitePct
-                  }%`,
-                  backgroundColor: orientation === 'w' ? '#1B1917' : '#F3F3F2',
-                }}
-              />
-              <div
-                className="w-full transition-all duration-300 flex-1"
-                style={{
-                  backgroundColor: orientation === 'w' ? '#F3F3F2' : '#1B1917',
-                }}
-              />
-              <span
-                className={`absolute left-0 right-0 text-center text-[9px] font-extrabold font-mono-tabular tabular-nums px-0.5 leading-tight ${
-                  evalSnapshot.whitePct >= 50
-                    ? orientation === 'w'
-                      ? 'bottom-1 text-[#21201D]'
-                      : 'top-1 text-[#21201D]'
-                    : orientation === 'w'
-                      ? 'top-1 text-[#F3F3F2]'
-                      : 'bottom-1 text-[#F3F3F2]'
-                }`}
-              >
-                {evalSnapshot.label}
+          <div className="w-full max-w-[640px] flex flex-col">
+            {/* Top Player Row aligned over board */}
+            <div className="pl-[32px] sm:pl-[40px] flex items-center justify-between py-1.5 pr-1 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-3.5 h-3.5 rounded-sm border border-[#4A4742] shrink-0 ${
+                    topColor === 'w' ? 'bg-[#F3F3F2]' : 'bg-[#1B1917]'
+                  }`}
+                />
+                <span className="font-bold text-white truncate">{topUsername}</span>
+                {topColor === analysis.playerColor && (
+                  <span className="text-[10px] font-bold text-[#81B64C]">({dict.youTag})</span>
+                )}
+              </div>
+              <span className="font-mono-tabular tabular-nums text-xs font-extrabold text-[#DAD9D7]">
+                {dict.accuracyLabel} {topStats.accuracyPct}%
               </span>
             </div>
 
-            {/* Board Column */}
-            <div className="flex-1 min-w-0">
-              {/* Top Player Row */}
-              <div className="flex items-center justify-between py-1.5 px-1 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-3.5 h-3.5 rounded-sm border border-[#4A4742] shrink-0 ${
-                      topColor === 'w' ? 'bg-[#F3F3F2]' : 'bg-[#1B1917]'
-                    }`}
-                  />
-                  <span className="font-bold text-white truncate">{topUsername}</span>
-                  {topColor === analysis.playerColor && (
-                    <span className="text-[10px] font-bold text-[#81B64C]">({dict.youTag})</span>
-                  )}
-                </div>
-                <span className="font-mono-tabular tabular-nums text-xs font-extrabold text-[#DAD9D7]">
-                  {dict.accuracyLabel} {topStats.accuracyPct}%
-                </span>
+            {/* Flush Eval Bar + Board Row */}
+            <div className="flex items-stretch gap-1.5 sm:gap-2">
+              <EvaluationBar snapshot={evalSnapshot} lang={lang} />
+              <div className="flex-1 min-w-0">
+                <ChessBoard
+                  fen={boardView.fen}
+                  moves={gameMovesForBoard}
+                  activeMoveCount={boardView.activeMoveCount}
+                  orientation={orientation}
+                  canInteract={isQuizActive}
+                  playerColor={isQuizActive && focusedMove ? focusedMove.color : null}
+                  lastMove={boardView.lastMove}
+                  arrowMode={arrowMode}
+                  arrows={mergedBoardArrows}
+                  highlights={userHighlights}
+                  onArrowsChange={handleBoardArrowsChange}
+                  onHighlightsChange={setUserHighlights}
+                  lang={lang}
+                  onMove={handleStudentQuizMove}
+                />
               </div>
+            </div>
 
-              <ChessBoard
-                fen={boardView.fen}
-                moves={gameMovesForBoard}
-                activeMoveCount={boardView.activeMoveCount}
-                orientation={orientation}
-                canInteract={isQuizActive}
-                playerColor={isQuizActive && focusedMove ? focusedMove.color : null}
-                lastMove={boardView.lastMove}
-                arrowMode={arrowMode}
-                arrows={mergedBoardArrows}
-                highlights={userHighlights}
-                onArrowsChange={handleBoardArrowsChange}
-                onHighlightsChange={setUserHighlights}
-                lang={lang}
-                onMove={handleStudentQuizMove}
-              />
-
-              {/* Bottom Player Row */}
-              <div className="flex items-center justify-between py-1.5 px-1 text-xs">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-3.5 h-3.5 rounded-sm border border-[#4A4742] shrink-0 ${
-                      bottomColor === 'w' ? 'bg-[#F3F3F2]' : 'bg-[#1B1917]'
-                    }`}
-                  />
-                  <span className="font-bold text-white truncate">{bottomUsername}</span>
-                  {bottomColor === analysis.playerColor && (
-                    <span className="text-[10px] font-bold text-[#81B64C]">({dict.youTag})</span>
-                  )}
-                </div>
-                <span className="font-mono-tabular tabular-nums text-xs font-extrabold text-[#81B64C]">
-                  {dict.accuracyLabel} {bottomStats.accuracyPct}%
-                </span>
+            {/* Bottom Player Row aligned under board */}
+            <div className="pl-[32px] sm:pl-[40px] flex items-center justify-between py-1.5 pr-1 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-3.5 h-3.5 rounded-sm border border-[#4A4742] shrink-0 ${
+                    bottomColor === 'w' ? 'bg-[#F3F3F2]' : 'bg-[#1B1917]'
+                  }`}
+                />
+                <span className="font-bold text-white truncate">{bottomUsername}</span>
+                {bottomColor === analysis.playerColor && (
+                  <span className="text-[10px] font-bold text-[#81B64C]">({dict.youTag})</span>
+                )}
               </div>
+              <span className="font-mono-tabular tabular-nums text-xs font-extrabold text-[#81B64C]">
+                {dict.accuracyLabel} {bottomStats.accuracyPct}%
+              </span>
             </div>
           </div>
 
@@ -2120,6 +3375,12 @@ export function CoachReviewStudio({
                       {entry.role === 'coach'
                         ? renderFormattedCoachText(entry.text)
                         : entry.text}
+                      {entry.streaming && (
+                        <span
+                          aria-hidden="true"
+                          className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-[#81B64C]/80 animate-pulse motion-reduce:animate-none"
+                        />
+                      )}
                     </div>
 
                     {entry.role === 'coach' &&
@@ -2142,7 +3403,7 @@ export function CoachReviewStudio({
                       )}
                   </motion.div>
                 ))}
-                {isCoachThinking && (
+                {isCoachThinking && !streamingEntryId && (
                   <div className="flex items-start">
                     <div className="rounded-lg px-3.5 py-2.5 text-xs bg-[#21201D] border border-[#3C3A36] text-[#BABABA] inline-flex items-center gap-2.5">
                       <span className="inline-flex items-center gap-1" aria-hidden="true">
@@ -2174,7 +3435,7 @@ export function CoachReviewStudio({
                 />
                 <button
                   type="submit"
-                  disabled={!chatInput.trim() || isCoachThinking}
+                  disabled={!chatInput.trim()}
                   className="min-h-[44px] min-w-[44px] px-3.5 py-2 rounded-md bg-[#81B64C] hover:bg-[#95C85E] disabled:opacity-40 text-[#142009] inline-flex items-center justify-center transition-colors"
                   aria-label={dict.coachSendAria}
                 >
@@ -2246,7 +3507,7 @@ export function CoachReviewStudio({
                     }`}
                   >
                     <span className="col-span-2 text-[#8B8987]">{pair.moveNumber}.</span>
-                    {pair.white && (
+                    {pair.white ? (
                       <button
                         type="button"
                         onClick={() => jumpToPly(pair.white!.ply, 'after_move')}
@@ -2259,6 +3520,8 @@ export function CoachReviewStudio({
                         <span className="truncate">{pair.white.san}</span>
                         <MoveQualityBadge quality={pair.white.classification} size="sm" lang={lang} />
                       </button>
+                    ) : (
+                      <span className="col-span-5 px-2 py-1.5 text-[#6E6B66]">...</span>
                     )}
                     {pair.black && (
                       <button

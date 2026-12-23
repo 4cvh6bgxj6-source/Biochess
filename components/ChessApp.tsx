@@ -33,12 +33,14 @@ import type {
   GameState,
   PieceColor,
   PlayerSummary,
+  PublicProfileStats,
   RecentMatchSummary,
   SavedGameReview,
+  SolvedPuzzleRecord,
   TimeControlId,
 } from '@/lib/types';
 import { BOT_DEFINITIONS, TIME_CONTROLS } from '@/lib/types';
-import { BIOCHESS_LOGO } from '@/lib/brand';
+import { BIOCHESS_HEADER_LOGO } from '@/lib/brand';
 import { PWAInstallButton } from './PWAInstallButton';
 import { getUiDict } from '@/lib/i18n';
 import { countryCodeToFlag, type WorldLocaleOption } from '@/lib/world-languages';
@@ -71,6 +73,8 @@ import {
   cancelPendingChallenge,
   claimTimeoutInFirestore,
   classifyMoveFirestoreError,
+  fetchPublicProfileStats,
+  fetchUserProfile,
   offerDrawInFirestore,
   registerBioChessUsername,
   requestOrAcceptRematchInFirestore,
@@ -94,11 +98,14 @@ import {
   subscribeOnlinePlayers,
   subscribeRecentMatches,
   submitMoveToFirestore,
+  syncMyPublicProfileStats,
   updateUserBoardPreferences,
   updateUserLocale,
   type GameDocSnapshot,
 } from '@/lib/firestore-chess';
 import { buildSafePgnFromMoves } from '@/lib/game-analyzer';
+import { loadAcademyProgress } from '@/lib/academy-types';
+import { computePublicProfileStats } from '@/lib/profile-stats';
 import { DAILY_PUZZLES, getPuzzleById } from '@/lib/puzzles';
 import { UsernameGateModal } from './UsernameGateModal';
 import { LobbyView, type LobbyTab } from './LobbyView';
@@ -112,6 +119,8 @@ import { BoardThemeProvider } from './BoardThemeContext';
 import { BoardStylePicker } from './BoardStylePicker';
 import { ChessTitleBadge } from './ChessTitleBadge';
 import { AcademyView } from './AcademyView';
+import { PlayerAvatar } from './PlayerAvatar';
+import { PlayerProfileView } from './PlayerProfileView';
 
 interface QueuedMoveEntry {
   id: string;
@@ -168,11 +177,24 @@ export function ChessApp() {
     messages: ChatMessage[];
   }>({ gameId: '', messages: [] });
 
-  const [viewMode, setViewMode] = useState<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy'>('lobby');
+  const [viewMode, setViewMode] = useState<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy' | 'profile'>('lobby');
   const [workspaceMode, setWorkspaceMode] = useState<'match' | 'puzzle'>('match');
   const [activePuzzleId, setActivePuzzleId] = useState<string | null>(null);
   const [localSolvedPuzzleIds, setLocalSolvedPuzzleIds] = useState<string[]>([]);
   const [firestoreSolvedPuzzleIds, setFirestoreSolvedPuzzleIds] = useState<string[]>([]);
+  const [firestoreSolvedPuzzles, setFirestoreSolvedPuzzles] = useState<SolvedPuzzleRecord[]>([]);
+  const [profileTargetUid, setProfileTargetUid] = useState<string | null>(null);
+  const [profilePreviousView, setProfilePreviousView] = useState<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy'>('lobby');
+  const [viewedProfileState, setViewedProfileState] = useState<{
+    uid: string;
+    profile: PlayerSummary | null;
+    stats: PublicProfileStats | null;
+    loaded: boolean;
+  } | null>(null);
+  const [opponentAvatarMap, setOpponentAvatarMap] = useState<
+    Record<string, { photoUrl?: string; avatarVersion?: number }>
+  >({});
+  const lastSyncedPublicStatsHashRef = useRef<string>('');
   const [lobbyTab, setLobbyTab] = useState<LobbyTab>('challenge');
   const [savedReviews, setSavedReviews] = useState<SavedGameReview[]>([]);
   const [offlineSavedReviews, setOfflineSavedReviews] = useState<SavedGameReview[]>([]);
@@ -200,7 +222,7 @@ export function ChessApp() {
   const latestGameRef = useRef<GameState | null>(null);
   const liveTimesRef = useRef<{ w: number; b: number }>({ w: 0, b: 0 });
   const activeGameIdRef = useRef<string | null>(null);
-  const viewModeRef = useRef<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy'>('lobby');
+  const viewModeRef = useRef<'lobby' | 'game' | 'coach' | 'stats' | 'puzzles' | 'academy' | 'profile'>('lobby');
   const workspaceModeRef = useRef<'match' | 'puzzle'>('match');
   const profileActiveGameIdRef = useRef<string>('');
   const hasRestoredInitialGameRef = useRef(false);
@@ -217,6 +239,19 @@ export function ChessApp() {
     ply: number;
     promise: Promise<void>;
   } | null>(null);
+  const localEvalControllersRef = useRef<
+    Map<string, { gameId: string; plyIndex: number; controller: AbortController }>
+  >(new Map());
+  const [botClassByMoveKey, setBotClassByMoveKey] = useState<
+    Record<
+      string,
+      {
+        classification: NonNullable<GameMove['classification']>;
+        cpLoss: number;
+        quality: NonNullable<GameMove['quality']>;
+      }
+    >
+  >({});
   const timeoutClaimedIdRef = useRef<string | null>(null);
   const timeoutClaimedGameIdsRef = useRef<Set<string>>(new Set());
   const timeoutRetryAfterRef = useRef<Record<string, number>>({});
@@ -290,17 +325,120 @@ export function ChessApp() {
     setLocalGamesById(localGamesByIdRef.current);
   }, []);
 
+  const recordBotMoveClassification = useCallback(
+    (payload: {
+      gameId: string;
+      plyIndex: number;
+      from: string;
+      to: string;
+      fenAfter: string;
+      classification: NonNullable<GameMove['classification']>;
+      cpLoss: number;
+      quality: NonNullable<GameMove['quality']>;
+    }) => {
+      const key = `${payload.gameId}:${payload.plyIndex}:${payload.from}:${payload.to}:${payload.fenAfter}`;
+      setBotClassByMoveKey((prev) => {
+        const existing = prev[key];
+        if (
+          existing &&
+          existing.classification === payload.classification &&
+          existing.cpLoss === payload.cpLoss
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [key]: {
+            classification: payload.classification,
+            cpLoss: payload.cpLoss,
+            quality: payload.quality,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const abortLocalEvaluations = useCallback((gameId?: string, fromPlyInclusive?: number) => {
+    for (const [key, entry] of localEvalControllersRef.current.entries()) {
+      const matchesGame = !gameId || entry.gameId === gameId;
+      const matchesPly =
+        fromPlyInclusive === undefined || entry.plyIndex >= fromPlyInclusive;
+      if (matchesGame && matchesPly) {
+        entry.controller.abort();
+        localEvalControllersRef.current.delete(key);
+      }
+    }
+  }, []);
+
   const scheduleLocalMoveEvaluation = useCallback(
-    (gameId: string, evalContext: LocalMoveEvalContext, updateHumanMeta: boolean): Promise<void> => {
+    (
+      gameId: string,
+      evalContext: LocalMoveEvalContext,
+      updateHumanMeta: boolean,
+      retryCount = 0
+    ): Promise<void> => {
+      const evalKey = `${gameId}:${evalContext.plyIndex}:${evalContext.from}:${evalContext.to}:${evalContext.fenAfter}`;
+      const existing = localEvalControllersRef.current.get(evalKey);
+      if (existing) {
+        existing.controller.abort();
+      }
+      const controller = new AbortController();
+      localEvalControllersRef.current.set(evalKey, {
+        gameId,
+        plyIndex: evalContext.plyIndex,
+        controller,
+      });
+
       return evaluatePlayedMoveWithStockfish(
         evalContext.fenBefore,
         evalContext.from,
         evalContext.to,
         evalContext.promotion,
         evalContext.lastMove,
-        evalContext.plyIndex
+        evalContext.plyIndex,
+        { depthPreset: 'balanced', signal: controller.signal }
       )
         .then((evalRes) => {
+          const tracked = localEvalControllersRef.current.get(evalKey);
+          if (tracked?.controller === controller) {
+            localEvalControllersRef.current.delete(evalKey);
+          }
+          if (controller.signal.aborted || evalRes.aborted) {
+            return;
+          }
+          // Never persist a transient shallow fallback as a definitive Stockfish 19 classification
+          if (evalRes.isDefinitive === false) {
+            if (retryCount < 1) {
+              const cur = localGamesByIdRef.current[gameId];
+              const stillMatches =
+                cur?.moves[evalContext.plyIndex]?.fen === evalContext.fenAfter &&
+                cur?.moves[evalContext.plyIndex]?.from === evalContext.from &&
+                cur?.moves[evalContext.plyIndex]?.to === evalContext.to;
+              if (stillMatches) {
+                window.setTimeout(() => {
+                  if (activeGameIdRef.current !== gameId) return;
+                  const latest = localGamesByIdRef.current[gameId];
+                  const mv = latest?.moves[evalContext.plyIndex];
+                  if (
+                    mv &&
+                    !mv.classification &&
+                    mv.fen === evalContext.fenAfter &&
+                    mv.from === evalContext.from &&
+                    mv.to === evalContext.to
+                  ) {
+                    void scheduleLocalMoveEvaluation(
+                      gameId,
+                      evalContext,
+                      updateHumanMeta,
+                      retryCount + 1
+                    );
+                  }
+                }, 450);
+              }
+            }
+            return;
+          }
           const cur = localGamesByIdRef.current[gameId];
           if (cur) {
             const patched = patchLocalMoveEvaluation(cur, evalContext, evalRes);
@@ -321,7 +459,10 @@ export function ChessApp() {
           }
         })
         .catch(() => {
-          // Non-fatal fallback: keep move playable without crashing
+          const tracked = localEvalControllersRef.current.get(evalKey);
+          if (tracked?.controller === controller) {
+            localEvalControllersRef.current.delete(evalKey);
+          }
         });
     },
     [commitLocalGameState]
@@ -339,11 +480,15 @@ export function ChessApp() {
       setViewMode('game');
       return;
     }
+    if (activeGameIdRef.current && activeGameIdRef.current !== gameId) {
+      abortLocalEvaluations(activeGameIdRef.current);
+    }
     activeGameIdRef.current = gameId;
     viewModeRef.current = 'game';
     activeGameDocRef.current = null;
     activeMovesStateRef.current = { gameId: '', moves: [] };
     botTurnKeyRef.current = '';
+    pendingLocalHumanEvalRef.current = null;
     lastLocallyPlayedMoveRef.current = null;
     isFlushingQueueRef.current = false;
     flushPromiseRef.current = null;
@@ -367,7 +512,7 @@ export function ChessApp() {
     setActiveMessagesState({ gameId: '', messages: [] });
     setActiveGameId(gameId);
     setViewMode('game');
-  }, []);
+  }, [abortLocalEvaluations]);
 
   const attemptSettleGameElo = useCallback((uid: string, gameDoc: GameDocSnapshot) => {
     if (gameDoc.status === 'active') return;
@@ -552,6 +697,9 @@ export function ChessApp() {
         setActivePuzzleId(null);
         setLocalSolvedPuzzleIds([]);
         setFirestoreSolvedPuzzleIds([]);
+        setFirestoreSolvedPuzzles([]);
+        setProfileTargetUid(null);
+        setViewedProfileState(null);
         hasRestoredInitialGameRef.current = false;
         knownActivePvpIdsRef.current = new Set();
         settlingGameIdsRef.current.clear();
@@ -770,6 +918,7 @@ export function ChessApp() {
     const unsubMyPuzzles = subscribeMySolvedPuzzles(
       uid,
       (records) => {
+        setFirestoreSolvedPuzzles(records);
         setFirestoreSolvedPuzzleIds(records.map((r) => r.puzzleId));
       },
       (err) => {
@@ -829,6 +978,146 @@ export function ChessApp() {
     const seen = new Set(savedReviews.map((r) => r.id));
     return [...savedReviews, ...offlineSavedReviews.filter((r) => !seen.has(r.id))];
   }, [authUser, hasProfile, savedReviews, offlineSavedReviews]);
+
+  const ownProfileStats = useMemo<PublicProfileStats | null>(() => {
+    if (!effectiveProfile) return null;
+    const uid = authUser?.uid || effectiveProfile.uid || 'local_guest';
+    const academyProgress =
+      typeof window !== 'undefined'
+        ? loadAcademyProgress(authUser?.uid)
+        : {
+            completedLessonIds: [],
+            streakDays: 0,
+            lastPracticeDate: null,
+            lastLessonId: null,
+            xp: 0,
+          };
+    const mergedPuzzles: SolvedPuzzleRecord[] =
+      firestoreSolvedPuzzles.length > 0
+        ? firestoreSolvedPuzzles
+        : Array.from(solvedPuzzleIds).map((id) => ({
+            puzzleId: id,
+            attempts: 1,
+            solvedAtMs: Date.now(),
+          }));
+    return computePublicProfileStats({
+      uid,
+      profile: effectiveProfile,
+      reviews: mergedSavedReviews,
+      solvedPuzzles: mergedPuzzles,
+      academyProgress,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveProfile, authUser?.uid, mergedSavedReviews, firestoreSolvedPuzzles, solvedPuzzleIds, viewMode]);
+
+  useEffect(() => {
+    if (!authUser || !profile || !ownProfileStats) return;
+    const hashObj = { ...ownProfileStats, updatedAtMs: 0 };
+    const hash = JSON.stringify(hashObj);
+    if (hash === lastSyncedPublicStatsHashRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastSyncedPublicStatsHashRef.current = hash;
+      void syncMyPublicProfileStats(authUser.uid, ownProfileStats);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [authUser, profile, ownProfileStats]);
+
+  const openPlayerProfile = useCallback(
+    (targetUid?: string) => {
+      const resolvedUid = targetUid || authUser?.uid || effectiveProfile?.uid || 'local_guest';
+      if (viewModeRef.current !== 'profile') {
+        setProfilePreviousView(viewModeRef.current);
+      }
+      setProfileTargetUid(resolvedUid);
+      setViewMode('profile');
+    },
+    [authUser?.uid, effectiveProfile?.uid]
+  );
+
+  useEffect(() => {
+    if (viewMode !== 'profile' || !profileTargetUid) return;
+    const isOwn = Boolean(
+      (authUser?.uid && profileTargetUid === authUser.uid) ||
+        profileTargetUid === effectiveProfile?.uid
+    );
+    if (isOwn) return;
+
+    let cancelled = false;
+    const targetUid = profileTargetUid;
+
+    Promise.all([
+      fetchUserProfile(targetUid),
+      fetchPublicProfileStats(targetUid),
+    ])
+      .then(([prof, stats]) => {
+        if (cancelled) return;
+        setViewedProfileState({
+          uid: targetUid,
+          profile: prof,
+          stats,
+          loaded: true,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setViewedProfileState({
+          uid: targetUid,
+          profile: null,
+          stats: null,
+          loaded: true,
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode, profileTargetUid, authUser?.uid, effectiveProfile?.uid]);
+
+  const playerAvatarsByUid = useMemo(() => {
+    const map: Record<string, { photoUrl?: string; avatarVersion?: number }> = {
+      ...opponentAvatarMap,
+    };
+    for (const p of onlinePlayers) {
+      if (p.uid && (p.photoUrl || typeof p.avatarVersion === 'number')) {
+        map[p.uid] = { photoUrl: p.photoUrl, avatarVersion: p.avatarVersion };
+      }
+    }
+    for (const p of leaderboard) {
+      if (p.uid && (p.photoUrl || typeof p.avatarVersion === 'number')) {
+        map[p.uid] = { photoUrl: p.photoUrl, avatarVersion: p.avatarVersion };
+      }
+    }
+    if (effectiveProfile?.uid) {
+      map[effectiveProfile.uid] = {
+        photoUrl: effectiveProfile.photoUrl,
+        avatarVersion: effectiveProfile.avatarVersion,
+      };
+    }
+    return map;
+  }, [opponentAvatarMap, onlinePlayers, leaderboard, effectiveProfile]);
+
+  useEffect(() => {
+    if (!activeGameDoc || activeGameDoc.isBotGame || !authUser) return;
+    const candidateUids = [activeGameDoc.whiteUid, activeGameDoc.blackUid].filter(
+      (u) => u && u !== authUser.uid && u !== 'bot'
+    );
+    for (const oppUid of candidateUids) {
+      if (opponentAvatarMap[oppUid]) continue;
+      if (
+        onlinePlayers.some((p) => p.uid === oppUid && (p.photoUrl || typeof p.avatarVersion === 'number')) ||
+        leaderboard.some((p) => p.uid === oppUid && (p.photoUrl || typeof p.avatarVersion === 'number'))
+      ) {
+        continue;
+      }
+      fetchUserProfile(oppUid).then((prof) => {
+        if (!prof?.uid) return;
+        setOpponentAvatarMap((prev) => ({
+          ...prev,
+          [prof.uid!]: { photoUrl: prof.photoUrl, avatarVersion: prof.avatarVersion },
+        }));
+      });
+    }
+  }, [activeGameDoc, authUser, onlinePlayers, leaderboard, opponentAvatarMap]);
 
   const activePuzzle = useMemo(() => getPuzzleById(activePuzzleId), [activePuzzleId]);
 
@@ -983,13 +1272,33 @@ export function ChessApp() {
       optimisticResign.gameId === activeGameId &&
       resultState.status === 'active'
     ) {
-      return {
+      resultState = {
         ...resultState,
         status: 'resigned',
         winner: optimisticResign.winner,
         endReason: optimisticResign.endReason,
         drawOfferBy: null,
       };
+    }
+
+    if (resultState.isBotGame && resultState.moves.length > 0) {
+      let changed = false;
+      const enrichedMoves = resultState.moves.map((m, idx) => {
+        if (m.classification) return m;
+        const entry =
+          botClassByMoveKey[`${resultState.id}:${idx}:${m.from}:${m.to}:${m.fen}`];
+        if (!entry) return m;
+        changed = true;
+        return {
+          ...m,
+          quality: entry.quality,
+          classification: entry.classification,
+          cpLoss: entry.cpLoss,
+        };
+      });
+      if (changed) {
+        resultState = { ...resultState, moves: enrichedMoves };
+      }
     }
 
     return resultState;
@@ -1001,6 +1310,7 @@ export function ChessApp() {
     activeMessagesState,
     optimisticMoves,
     optimisticResign,
+    botClassByMoveKey,
   ]);
 
   // Prune optimistic moves once Firestore doc & moves subcollection snapshots have caught up
@@ -1503,6 +1813,7 @@ export function ChessApp() {
         liveBlackMs: liveTimesRef.current.b,
         humanLastMoveMeta: meta,
         lang: activeLangRef.current,
+        onMoveClassified: recordBotMoveClassification,
       })
         .then((submitted) => {
           if (!submitted && botTurnKeyRef.current === turnKey) {
@@ -1527,6 +1838,7 @@ export function ChessApp() {
     botMovesLen,
     botMovesSynced,
     commitLocalGameState,
+    recordBotMoveClassification,
     scheduleLocalMoveEvaluation,
   ]);
 
@@ -1802,12 +2114,22 @@ export function ChessApp() {
               break;
             }
 
+            const enrichedMove: GameMove = {
+              ...item.move,
+              quality: res.quality,
+              ...(res.classification && res.isDefinitive !== false
+                ? {
+                    classification: res.classification,
+                    cpLoss:
+                      typeof res.cpLoss === 'number'
+                        ? Math.max(0, Math.round(res.cpLoss))
+                        : 0,
+                  }
+                : {}),
+            };
             const nextCachedMoves = isBranchItem
-              ? [
-                  ...commitGame.moves.slice(0, item.branchFromPly!),
-                  { ...item.move, quality: res.quality },
-                ]
-              : [...commitGame.moves, { ...item.move, quality: res.quality }];
+              ? [...commitGame.moves.slice(0, item.branchFromPly!), enrichedMove]
+              : [...commitGame.moves, enrichedMove];
 
             lastCommittedInFlushRef.current = {
               gameId: item.gameId,
@@ -1823,6 +2145,21 @@ export function ChessApp() {
             };
 
             if (commitGame.isBotGame) {
+              if (res.classification && res.isDefinitive !== false) {
+                recordBotMoveClassification({
+                  gameId: item.gameId,
+                  plyIndex: item.ply - 1,
+                  from: item.from,
+                  to: item.to,
+                  fenAfter: item.fen,
+                  classification: res.classification,
+                  cpLoss:
+                    typeof res.cpLoss === 'number'
+                      ? Math.max(0, Math.round(res.cpLoss))
+                      : 0,
+                  quality: res.quality || 'good',
+                });
+              }
               humanMoveMetaRef.current = {
                 gameId: item.gameId,
                 ply: item.ply,
@@ -1967,6 +2304,10 @@ export function ChessApp() {
           captured: res.captured,
           inCheck: res.inCheck,
         };
+        if (branchFromPly !== undefined) {
+          // Cancel superseded evaluations from the rewound branch
+          abortLocalEvaluations(localGame.id, branchFromPly);
+        }
         commitLocalGameState(res.nextGame);
         pendingLocalHumanEvalRef.current = {
           gameId: localGame.id,
@@ -2191,7 +2532,13 @@ export function ChessApp() {
 
       void flushMoveQueue();
     },
-    [commitLocalGameState, flushMoveQueue, scheduleLocalMoveEvaluation, showTransientGameError]
+    [
+      abortLocalEvaluations,
+      commitLocalGameState,
+      flushMoveQueue,
+      scheduleLocalMoveEvaluation,
+      showTransientGameError,
+    ]
   );
 
   const buildSafeReviewGameSnapshot = useCallback(
@@ -2635,23 +2982,23 @@ export function ChessApp() {
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
       <header className="sticky top-0 z-40 border-b border-[#3C3A36] bg-[#262421] pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
         <div className="max-w-[1160px] mx-auto px-3 sm:px-6 h-12 md:h-14 flex items-center justify-between gap-2 sm:gap-6 lg:gap-8">
-          {/* Zone 1: BioChess Emblem + Wordmark */}
+          {/* Zone 1: BioChess Header Wordmark Logo (symbol + BioChess text) */}
           <button
             type="button"
             onClick={() => navigateToLobbyTab()}
-            className="inline-flex items-center gap-1.5 sm:gap-2.5 text-sm sm:text-lg font-extrabold tracking-tight text-white whitespace-nowrap shrink-0"
+            aria-label="BioChess"
+            className="inline-flex items-center whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#81B64C]/60 rounded"
           >
-            <span className="relative w-7 h-7 sm:w-9 sm:h-9 rounded overflow-hidden border border-[#3C3A36] bg-[#0F1419] shrink-0">
-              <Image
-                src={BIOCHESS_LOGO}
-                alt="BioChess"
-                fill
-                sizes="(max-width: 640px) 28px, 36px"
-                className="object-cover"
-                referrerPolicy="no-referrer"
-              />
-            </span>
-            <span>BioChess</span>
+            <Image
+              src={BIOCHESS_HEADER_LOGO}
+              alt="BioChess"
+              width={1062}
+              height={230}
+              priority
+              unoptimized
+              className="h-6 sm:h-7 md:h-8 w-auto object-contain block"
+              referrerPolicy="no-referrer"
+            />
           </button>
 
           {/* Zone 2: Clean Chess.com-style single-line navigation links */}
@@ -2771,22 +3118,44 @@ export function ChessApp() {
                   <span>{dict.signInWithGoogle}</span>
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  title={effectiveProfile.username}
-                  aria-label={`${effectiveProfile.username} - ${dict.logoutAria}`}
-                  className="px-3 py-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#E5E4E2] text-xs font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-                >
-                  {countryCodeToFlag(effectiveProfile.country) && (
-                    <span className="text-sm leading-none shrink-0" aria-hidden="true">
-                      {countryCodeToFlag(effectiveProfile.country)}
-                    </span>
-                  )}
-                  <ChessTitleBadge elo={effectiveProfile.elo} size="xs" />
-                  <span className="max-w-[110px] truncate">{effectiveProfile.username}</span>
-                  <LogOut className="w-3.5 h-3.5 text-[#9E9D9A] shrink-0" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openPlayerProfile(effectiveProfile.uid)}
+                    title={effectiveProfile.username}
+                    aria-label={effectiveProfile.username}
+                    className={`pl-1.5 pr-2.5 py-1 rounded border text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      viewMode === 'profile' &&
+                      (!profileTargetUid || profileTargetUid === effectiveProfile.uid)
+                        ? 'bg-[#3C3A36] border-[#81B64C] text-white'
+                        : 'bg-[#302E2B] hover:bg-[#3C3A36] border-[#3C3A36] text-[#E5E4E2]'
+                    }`}
+                  >
+                    <PlayerAvatar
+                      uid={effectiveProfile.uid}
+                      username={effectiveProfile.username}
+                      photoUrl={effectiveProfile.photoUrl}
+                      avatarVersion={effectiveProfile.avatarVersion}
+                      size="xs"
+                    />
+                    {countryCodeToFlag(effectiveProfile.country) && (
+                      <span className="text-sm leading-none shrink-0" aria-hidden="true">
+                        {countryCodeToFlag(effectiveProfile.country)}
+                      </span>
+                    )}
+                    <ChessTitleBadge elo={effectiveProfile.elo} size="xs" />
+                    <span className="max-w-[110px] truncate">{effectiveProfile.username}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    title={dict.logoutAria}
+                    aria-label={dict.logoutAria}
+                    className="p-1.5 rounded bg-[#302E2B] hover:bg-[#3C3A36] border border-[#3C3A36] text-[#9E9D9A] hover:text-white transition-colors shrink-0 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               )
             ) : (
               <span className="text-xs font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
@@ -2812,16 +3181,28 @@ export function ChessApp() {
                   {dict.backToGame}
                 </button>
               ) : (
-                <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-[#302E2B] border border-[#3C3A36] text-[11px] font-bold text-[#E5E4E2] whitespace-nowrap shrink-0">
-                  {countryCodeToFlag(effectiveProfile.country) && (
-                    <span className="text-xs leading-none shrink-0" aria-hidden="true">
-                      {countryCodeToFlag(effectiveProfile.country)}
-                    </span>
-                  )}
+                <button
+                  type="button"
+                  onClick={() => openPlayerProfile(effectiveProfile.uid)}
+                  aria-label={effectiveProfile.username}
+                  className={`inline-flex items-center gap-1.5 pl-1 pr-2 py-0.5 rounded border text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    viewMode === 'profile' &&
+                    (!profileTargetUid || profileTargetUid === effectiveProfile.uid)
+                      ? 'bg-[#3C3A36] border-[#81B64C] text-white'
+                      : 'bg-[#302E2B] hover:bg-[#3C3A36] border-[#3C3A36] text-[#E5E4E2]'
+                  }`}
+                >
+                  <PlayerAvatar
+                    uid={effectiveProfile.uid}
+                    username={effectiveProfile.username}
+                    photoUrl={effectiveProfile.photoUrl}
+                    avatarVersion={effectiveProfile.avatarVersion}
+                    size="xs"
+                  />
                   <ChessTitleBadge elo={effectiveProfile.elo} size="xs" />
-                  <span className="max-w-[90px] truncate">{effectiveProfile.username}</span>
+                  <span className="max-w-[78px] truncate">{effectiveProfile.username}</span>
                   <span className="text-[#81B64C] font-mono-tabular">{effectiveProfile.elo}</span>
-                </span>
+                </button>
               )
             ) : (
               <span className="text-[11px] font-semibold text-[#9E9D9A] whitespace-nowrap shrink-0">
@@ -2923,6 +3304,8 @@ export function ChessApp() {
                 confirmedCheckmate={confirmedCheckmate}
                 muted={muted}
                 onToggleMute={handleToggleMute}
+                onOpenProfile={openPlayerProfile}
+                playerAvatarsByUid={playerAvatarsByUid}
                 onMove={handlePlayerMove}
                 onSendChat={(text) => {
                   if (isLocalGameId(activeGame.id)) {
@@ -3154,6 +3537,25 @@ export function ChessApp() {
                 onOpenCoachStudio={() => {
                   void handleOpenCoachStudio();
                 }}
+                onNewBot={() => navigateToLobbyTab('bots')}
+                onNewOnlineGame={() => navigateToLobbyTab('challenge')}
+                onNewDummyGame={() => {
+                  const currentLocal = localGamesByIdRef.current[activeGame.id] || activeGame;
+                  const nextColorPref: ColorPref = currentLocal.white.isBot ? 'w' : 'b';
+                  const nextGame = createLocalBotGame({
+                    playerName: effectiveProfile.username,
+                    playerUid: effectiveProfile.uid,
+                    playerElo: effectiveProfile.elo,
+                    playerCountry: effectiveProfile.country,
+                    botId: 'dummy',
+                    timeControl: currentLocal.timeControl,
+                    colorPref: nextColorPref,
+                    lang: activeLangRef.current,
+                  });
+                  commitLocalGameState(nextGame);
+                  openGameRoom(nextGame.id);
+                  soundFX.playChallenge();
+                }}
               />
             </motion.div>
           ) : (
@@ -3272,6 +3674,74 @@ export function ChessApp() {
               onBackToLobby={() => navigateToLobbyTab()}
             />
           </motion.div>
+        ) : viewMode === 'profile' ? (
+          <motion.div
+            key={`profile-${profileTargetUid || effectiveProfile.uid || 'me'}`}
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14 }}
+          >
+            {(() => {
+              const isOwnProfile = Boolean(
+                !profileTargetUid ||
+                  (authUser?.uid && profileTargetUid === authUser.uid) ||
+                  profileTargetUid === effectiveProfile.uid
+              );
+              const cachedOther =
+                !isOwnProfile && profileTargetUid
+                  ? leaderboard.find((p) => p.uid === profileTargetUid) ||
+                    onlinePlayers.find((p) => p.uid === profileTargetUid) ||
+                    null
+                  : null;
+              const fetchedOther =
+                !isOwnProfile && viewedProfileState?.uid === profileTargetUid
+                  ? viewedProfileState
+                  : null;
+              const targetProfile = isOwnProfile
+                ? effectiveProfile
+                : fetchedOther?.profile || cachedOther;
+              const targetStats = isOwnProfile ? ownProfileStats : (fetchedOther?.stats ?? null);
+              const loadingTargetStats = isOwnProfile ? false : !fetchedOther?.loaded;
+              if (!targetProfile) {
+                return (
+                  <div className="max-w-3xl mx-auto px-4 py-16 flex flex-col items-center justify-center gap-3 text-center">
+                    <Loader2 className="w-7 h-7 animate-spin text-[#81B64C]" />
+                    <p className="text-sm text-[#BABABA]">
+                      {activeLang.startsWith('it')
+                        ? 'Caricamento profilo...'
+                        : 'Loading profile...'}
+                    </p>
+                  </div>
+                );
+              }
+              return (
+                <PlayerProfileView
+                  profile={targetProfile}
+                  isOwnProfile={isOwnProfile}
+                  stats={targetStats}
+                  loadingStats={loadingTargetStats}
+                  lang={activeLang}
+                  isOfflineGuest={isOwnProfile && isOfflineGuest}
+                  backLabel={
+                    profilePreviousView === 'game'
+                      ? dict.backToGame
+                      : activeLang.startsWith('it')
+                        ? 'Indietro'
+                        : 'Back'
+                  }
+                  onBack={() => {
+                    const dest =
+                      profilePreviousView === 'game' && activeGame ? 'game' : profilePreviousView;
+                    setViewMode(dest);
+                  }}
+                  onProfileUpdated={(patch) => {
+                    setProfile((prev) => (prev ? { ...prev, ...patch } : prev));
+                  }}
+                  onSignOut={isOwnProfile && !isOfflineGuest ? () => void handleLogout() : undefined}
+                />
+              );
+            })()}
+          </motion.div>
         ) : (
           <motion.div
             key="lobby"
@@ -3295,6 +3765,7 @@ export function ChessApp() {
               challengeError={challengeError}
               onClearChallengeError={() => setChallengeError(null)}
               initialTargetUsername={inviteTarget}
+              onOpenProfile={openPlayerProfile}
               onSendChallenge={(toUsername, timeControl, colorPref) => {
                 if (!authUser || !profile) {
                   setChallengeError(offlineCopy.onlinePvpRequiresLogin);
