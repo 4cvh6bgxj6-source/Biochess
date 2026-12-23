@@ -1941,26 +1941,21 @@ export async function submitMoveToFirestore(params: {
     cpLoss: 0,
     isDefinitive: false,
   };
-  try {
-    preEvalResult = game.isBotGame
-      ? await evaluatePlayedMoveWithStockfish(
-          preBaseFen,
-          from,
-          to,
-          preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-          prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
-          preBaseMovesCount
-        )
-      : evaluatePlayedMove(
-          preBaseFen,
-          from,
-          to,
-          preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
-          prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
-          preBaseMovesCount
-        );
-  } catch {
-    preEvalResult = { quality: 'good', cpLoss: 0, isDefinitive: false };
+  // Only evaluate synchronously for Bot/Dummy games. Online PvP moves must commit
+  // immediately without blocking the main JS thread on alpha-beta searches.
+  if (game.isBotGame) {
+    try {
+      preEvalResult = await evaluatePlayedMoveWithStockfish(
+        preBaseFen,
+        from,
+        to,
+        preMoveRes.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+        prevMove ? { to: prevMove.to, captured: prevMove.captured } : undefined,
+        preBaseMovesCount
+      );
+    } catch {
+      preEvalResult = { quality: 'good', cpLoss: 0, isDefinitive: false };
+    }
   }
 
   const gameRef = doc(db, 'games', game.id);
@@ -2165,7 +2160,7 @@ export async function submitMoveToFirestore(params: {
       }
 
       let evalResult = preEvalResult;
-      if (branchBaseFen !== preBaseFen) {
+      if (latest.isBotGame && branchBaseFen !== preBaseFen) {
         try {
           const reEval = evaluatePlayedMove(
             branchBaseFen,
@@ -4274,20 +4269,121 @@ export async function fetchUserAvatarDataUrl(uid: string): Promise<string | null
   }
 }
 
+export type UploadUserAvatarResult =
+  | {
+      ok: true;
+      mode: 'storage';
+      photoUrl: string;
+      avatarVersion: number;
+    }
+  | {
+      ok: true;
+      mode: 'firestore_fallback';
+      photoUrl: '';
+      avatarVersion: number;
+      warning: string;
+      storageCode: string;
+    }
+  | {
+      ok: false;
+      error: string;
+      storageCode: string;
+      firestoreCode?: string;
+    };
+
+function extractFirebaseErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    return (err as { code: string }).code;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const match = msg.match(/\b((?:storage|firestore)\/[a-z0-9-]+|permission-denied|unauthenticated)\b/i);
+  return match ? match[1].toLowerCase() : 'unknown';
+}
+
+function describeStorageError(code: string, isIt: boolean): string {
+  switch (code) {
+    case 'storage/unauthorized':
+      return isIt
+        ? 'Permesso negato su Firebase Storage (storage/unauthorized). Pubblica storage.rules nella console Firebase.'
+        : 'Permission denied on Firebase Storage (storage/unauthorized). Publish storage.rules in Firebase Console.';
+    case 'storage/bucket-not-found':
+      return isIt
+        ? 'Bucket Firebase Storage non trovato o non inizializzato (storage/bucket-not-found).'
+        : 'Firebase Storage bucket not found or not initialized (storage/bucket-not-found).';
+    case 'storage/project-not-found':
+      return isIt
+        ? 'Progetto Firebase non trovato per Storage (storage/project-not-found).'
+        : 'Firebase project not found for Storage (storage/project-not-found).';
+    case 'storage/unauthenticated':
+      return isIt
+        ? 'Sessione scaduta o non autenticata (storage/unauthenticated). Effettua di nuovo l’accesso.'
+        : 'Session expired or unauthenticated (storage/unauthenticated). Please sign in again.';
+    case 'storage/quota-exceeded':
+      return isIt
+        ? 'Quota Firebase Storage superata (storage/quota-exceeded).'
+        : 'Firebase Storage quota exceeded (storage/quota-exceeded).';
+    case 'storage/retry-limit-exceeded':
+      return isIt
+        ? 'Connessione a Firebase Storage scaduta (storage/retry-limit-exceeded). Controlla la rete e il bucket.'
+        : 'Firebase Storage request timed out (storage/retry-limit-exceeded). Check network and bucket setup.';
+    case 'storage/canceled':
+      return isIt
+        ? 'Caricamento annullato (storage/canceled).'
+        : 'Upload canceled (storage/canceled).';
+    case 'permission-denied':
+      return isIt
+        ? 'Permesso negato dalle regole Firestore (permission-denied). Pubblica firestore.rules nella console Firebase.'
+        : 'Permission denied by Firestore rules (permission-denied). Publish firestore.rules in Firebase Console.';
+    default:
+      return isIt
+        ? `Firebase Storage non disponibile (${code}).`
+        : `Firebase Storage unavailable (${code}).`;
+  }
+}
+
 export async function uploadUserAvatar(
   uid: string,
-  assets: PreparedAvatarAssets
-): Promise<{
-  ok: true;
-  mode: 'storage' | 'firestore_fallback';
-  photoUrl: string;
-  avatarVersion: number;
-}> {
+  assets: PreparedAvatarAssets,
+  rawLang = 'it'
+): Promise<UploadUserAvatarResult> {
+  const isIt = normalizeUiLang(rawLang) === 'it';
   if (!uid || !isValidIdStr(uid)) {
-    throw new Error('Invalid user id');
+    return {
+      ok: false,
+      error: isIt ? 'ID utente non valido.' : 'Invalid user id.',
+      storageCode: 'invalid-uid',
+    };
   }
+  if (!assets.storageBlob || assets.storageBlob.size <= 0 || assets.storageBlob.size > 5 * 1024 * 1024) {
+    return {
+      ok: false,
+      error: isIt
+        ? 'Dimensione immagine non valida (deve essere > 0 e ≤ 5 MB).'
+        : 'Invalid image size (must be > 0 and ≤ 5 MB).',
+      storageCode: 'invalid-size',
+    };
+  }
+  if (
+    assets.storageContentType !== 'image/webp' &&
+    assets.storageContentType !== 'image/jpeg'
+  ) {
+    return {
+      ok: false,
+      error: isIt
+        ? 'Formato immagine non supportato.'
+        : 'Unsupported image format.',
+      storageCode: 'invalid-format',
+    };
+  }
+
   const version = Date.now();
   const userRef = doc(db, 'users', uid);
+
+  // Repair legacy /users/{uid} docs before updating avatar metadata so strict rules succeed
+  await repairLegacyUserProfileIfNeeded(uid);
+
+  let storageCode = 'unknown';
+  let storageErrMsg = '';
 
   // Primary path: Firebase Storage
   try {
@@ -4297,13 +4393,26 @@ export async function uploadUserAvatar(
       cacheControl: 'public, max-age=3600',
     });
     const downloadUrl = await getDownloadURL(objRef);
-    if (isSafeAvatarUrl(downloadUrl)) {
+    if (!isSafeAvatarUrl(downloadUrl)) {
+      storageCode = 'invalid-download-url';
+      storageErrMsg = isIt
+        ? 'URL di download restituito da Storage non valido.'
+        : 'Invalid download URL returned by Storage.';
+    } else if (downloadUrl.length > 512) {
+      storageCode = 'url-too-long';
+      storageErrMsg = isIt
+        ? 'URL dell’immagine troppo lungo per le regole del profilo (> 512 caratteri).'
+        : 'Image URL exceeds profile rule limit (> 512 characters).';
+    } else {
       await updateDoc(userRef, {
         photoUrl: downloadUrl,
         avatarVersion: version,
         updatedAt: serverTimestamp(),
       });
-      // Clean up any old fallback doc (best effort)
+      // Clean up alternate extension + any old fallback doc (best effort)
+      const altExt = assets.storageExt === 'webp' ? 'jpg' : 'webp';
+      deleteObject(storageRef(storage, `avatars/${uid}/profile.${altExt}`)).catch(() => undefined);
+      deleteObject(storageRef(storage, `avatars/${uid}/profile.png`)).catch(() => undefined);
       deleteDoc(doc(db, 'users', uid, 'avatar', 'current')).catch(() => undefined);
       return {
         ok: true,
@@ -4313,17 +4422,22 @@ export async function uploadUserAvatar(
       };
     }
   } catch (storageErr) {
-    console.warn(
-      '[BioChess][Profile] Firebase Storage upload unavailable, falling back to isolated avatar doc:',
-      storageErr
-    );
+    storageCode = extractFirebaseErrorCode(storageErr);
+    storageErrMsg = describeStorageError(storageCode, isIt);
+    console.error('[BioChess][Profile] Firebase Storage upload failed:', storageCode, storageErr);
   }
 
   // Fallback path: isolated publicly readable sub-doc /users/{uid}/avatar/current (<= 85KB)
+  // Always surface a visible warning describing the real Storage error (never hide it silently).
   if (!assets.fallbackDataUrl || !isSafeAvatarDataUrl(assets.fallbackDataUrl)) {
-    throw new Error('Avatar fallback image exceeds size limit');
+    return {
+      ok: false,
+      error: isIt
+        ? `${storageErrMsg} Anche il salvataggio alternativo non è disponibile perché l’immagine supera il limite.`
+        : `${storageErrMsg} Fallback save is also unavailable because the image exceeds the size limit.`,
+      storageCode,
+    };
   }
-  const path = `users/${uid}/avatar/current`;
   try {
     await setDoc(doc(db, 'users', uid, 'avatar', 'current'), {
       uid,
@@ -4340,30 +4454,66 @@ export async function uploadUserAvatar(
       mode: 'firestore_fallback',
       photoUrl: '',
       avatarVersion: version,
+      warning: isIt
+        ? `Foto salvata tramite fallback Firestore perché Firebase Storage ha risposto con errore: ${storageErrMsg}`
+        : `Photo saved via Firestore fallback because Firebase Storage returned an error: ${storageErrMsg}`,
+      storageCode,
     };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  } catch (fsErr) {
+    const fsCode = extractFirebaseErrorCode(fsErr);
+    console.error('[BioChess][Profile] Avatar fallback Firestore write failed:', fsCode, fsErr);
+    return {
+      ok: false,
+      error: isIt
+        ? `${storageErrMsg} Fallback Firestore fallito (${fsCode}). Pubblica sia storage.rules che firestore.rules nella console Firebase.`
+        : `${storageErrMsg} Firestore fallback failed (${fsCode}). Publish both storage.rules and firestore.rules in Firebase Console.`,
+      storageCode,
+      firestoreCode: fsCode,
+    };
   }
 }
 
-export async function removeUserAvatar(uid: string): Promise<void> {
-  if (!uid || !isValidIdStr(uid)) return;
-  // Best-effort cleanup of both Storage extensions and isolated fallback doc
-  await Promise.allSettled([
+export async function removeUserAvatar(
+  uid: string,
+  rawLang = 'it'
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const isIt = normalizeUiLang(rawLang) === 'it';
+  if (!uid || !isValidIdStr(uid)) {
+    return { ok: false, error: isIt ? 'ID utente non valido.' : 'Invalid user id.' };
+  }
+  await repairLegacyUserProfileIfNeeded(uid);
+
+  const cleanupResults = await Promise.allSettled([
     deleteObject(storageRef(storage, `avatars/${uid}/profile.webp`)),
     deleteObject(storageRef(storage, `avatars/${uid}/profile.jpg`)),
     deleteObject(storageRef(storage, `avatars/${uid}/profile.png`)),
     deleteDoc(doc(db, 'users', uid, 'avatar', 'current')),
   ]);
-  const path = `users/${uid}`;
+  for (const res of cleanupResults) {
+    if (res.status === 'rejected') {
+      const code = extractFirebaseErrorCode(res.reason);
+      if (code !== 'storage/object-not-found' && code !== 'not-found') {
+        console.warn('[BioChess][Profile] Avatar cleanup warning:', code, res.reason);
+      }
+    }
+  }
+
   try {
     await updateDoc(doc(db, 'users', uid), {
       photoUrl: '',
       avatarVersion: 0,
       updatedAt: serverTimestamp(),
     });
+    return { ok: true };
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    const code = extractFirebaseErrorCode(error);
+    console.error('[BioChess][Profile] Avatar metadata clear failed:', code, error);
+    return {
+      ok: false,
+      error: isIt
+        ? `Impossibile rimuovere la foto profilo (${code}). Verifica che firestore.rules sia aggiornato.`
+        : `Could not remove profile photo (${code}). Verify firestore.rules is published.`,
+    };
   }
 }
 
@@ -4374,10 +4524,17 @@ export async function changeBioChessUsername(
   rawLang = 'it'
 ): Promise<
   | { ok: true; username: string; usernameChangedAtMs: number }
-  | { ok: false; error: string; code?: 'invalid' | 'taken' | 'cooldown' | 'unchanged' | 'permission' }
+  | { ok: false; error: string; code?: 'invalid' | 'taken' | 'cooldown' | 'unchanged' | 'permission' | 'unauthenticated' }
 > {
   const isIt = normalizeUiLang(rawLang) === 'it';
   const t = getFsText(rawLang);
+  if (!uid || !isValidIdStr(uid)) {
+    return {
+      ok: false,
+      error: isIt ? 'Utente non autenticato.' : 'User is not authenticated.',
+      code: 'unauthenticated',
+    };
+  }
   const v = validateUsernameInput(rawNewUsername, rawLang);
   if (!v.ok) return { ok: false, error: v.error, code: 'invalid' };
 
@@ -4390,10 +4547,13 @@ export async function changeBioChessUsername(
     };
   }
 
-  // Verify availability & 30-day cooldown before committing
+  // Verify availability, ownership, legacy schema compliance & 30-day cooldown before committing
   try {
+    await repairLegacyUserProfileIfNeeded(uid);
+
+    const userRef = doc(db, 'users', uid);
     const [userSnap, newClaimSnap] = await Promise.all([
-      getDocFromServer(doc(db, 'users', uid)).catch(() => getDoc(doc(db, 'users', uid))),
+      getDocFromServer(userRef).catch(() => getDoc(userRef)),
       getDocFromServer(doc(db, 'usernames', v.key)).catch(() => getDoc(doc(db, 'usernames', v.key))),
     ]);
     if (!userSnap.exists()) {
@@ -4418,6 +4578,16 @@ export async function changeBioChessUsername(
     const oldDocKey =
       typeof uData.key === 'string' && /^[a-z0-9_]{2,20}$/.test(uData.key) ? uData.key : oldKey;
 
+    // Only delete the old /usernames doc if it actually exists AND belongs to this uid.
+    // Otherwise Firestore rules evaluate existing() == null and reject the entire batch.
+    let shouldDeleteOldClaim = false;
+    if (oldDocKey && oldDocKey !== v.key) {
+      const oldClaimSnap = await getDocFromServer(doc(db, 'usernames', oldDocKey)).catch(() =>
+        getDoc(doc(db, 'usernames', oldDocKey))
+      );
+      shouldDeleteOldClaim = Boolean(oldClaimSnap.exists() && oldClaimSnap.data()?.uid === uid);
+    }
+
     const batch = writeBatch(db);
     if (!newClaimSnap.exists()) {
       batch.set(doc(db, 'usernames', v.key), {
@@ -4426,13 +4596,13 @@ export async function changeBioChessUsername(
         createdAt: serverTimestamp(),
       });
     }
-    batch.update(doc(db, 'users', uid), {
+    batch.update(userRef, {
       username: v.username,
       key: v.key,
       usernameChangedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    if (oldDocKey && oldDocKey !== v.key) {
+    if (shouldDeleteOldClaim && oldDocKey && oldDocKey !== v.key) {
       batch.delete(doc(db, 'usernames', oldDocKey));
     }
     await batch.commit();
@@ -4443,19 +4613,31 @@ export async function changeBioChessUsername(
       usernameChangedAtMs: Date.now(),
     };
   } catch (err) {
+    const code = extractFirebaseErrorCode(err);
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.toLowerCase().includes('permission')) {
+    if (code === 'unauthenticated') {
       return {
         ok: false,
         error: isIt
-          ? 'Cambio nome bloccato dal server: verifica il limite di 30 giorni o che il nome non sia già in uso.'
-          : 'Username change rejected by server: check the 30-day limit or username availability.',
+          ? 'Sessione non valida (unauthenticated). Effettua di nuovo l’accesso.'
+          : 'Invalid session (unauthenticated). Please sign in again.',
+        code: 'unauthenticated',
+      };
+    }
+    if (code === 'permission-denied' || msg.toLowerCase().includes('permission')) {
+      return {
+        ok: false,
+        error: isIt
+          ? 'Cambio nome bloccato dalle regole Firestore (permission-denied): pubblica firestore.rules aggiornato, verifica il limite dei 30 giorni o che il nome non sia già in uso.'
+          : 'Username change rejected by Firestore rules (permission-denied): publish updated firestore.rules, check the 30-day limit, or verify username availability.',
         code: 'permission',
       };
     }
     return {
       ok: false,
-      error: isIt ? 'Impossibile aggiornare il nome utente ora.' : 'Could not update username right now.',
+      error: isIt
+        ? `Impossibile aggiornare il nome utente ora (${code}).`
+        : `Could not update username right now (${code}).`,
     };
   }
 }

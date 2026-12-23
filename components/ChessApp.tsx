@@ -1382,15 +1382,19 @@ export function ChessApp() {
     }
 
     if (shouldPruneMoves || shouldClearOptimisticResign) {
-      const t = setTimeout(() => {
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
         if (shouldPruneMoves) {
           setOptimisticMoves(filtered);
         }
         if (shouldClearOptimisticResign) {
           setOptimisticResign(null);
         }
-      }, 0);
-      return () => clearTimeout(t);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [
     activeGameId,

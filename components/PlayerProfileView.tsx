@@ -80,7 +80,7 @@ export function PlayerProfileView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [avatarBusy, setAvatarBusy] = useState(false);
-  const [avatarMsg, setAvatarMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [avatarMsg, setAvatarMsg] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
   const [editing, setEditing] = useState(false);
   const [usernameInput, setUsernameInput] = useState(profile.username);
@@ -168,7 +168,11 @@ export function PlayerProfileView({
         return;
       }
 
-      const result = await uploadUserAvatar(profile.uid, prepared.assets);
+      const result = await uploadUserAvatar(profile.uid, prepared.assets, lang);
+      if (!result.ok) {
+        setAvatarMsg({ type: 'err', text: result.error });
+        return;
+      }
       clearPlayerAvatarCache(profile.uid);
       if (result.mode === 'firestore_fallback' && prepared.assets.fallbackDataUrl) {
         primePlayerAvatarCache(profile.uid, result.avatarVersion, prepared.assets.fallbackDataUrl);
@@ -177,16 +181,21 @@ export function PlayerProfileView({
         photoUrl: result.photoUrl || undefined,
         avatarVersion: result.avatarVersion,
       });
-      setAvatarMsg({
-        type: 'ok',
-        text: isIt ? 'Foto profilo aggiornata.' : 'Profile photo updated.',
-      });
-    } catch {
+      if (result.mode === 'firestore_fallback') {
+        setAvatarMsg({ type: 'warn', text: result.warning });
+      } else {
+        setAvatarMsg({
+          type: 'ok',
+          text: isIt ? 'Foto profilo aggiornata.' : 'Profile photo updated.',
+        });
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
       setAvatarMsg({
         type: 'err',
         text: isIt
-          ? 'Errore durante il caricamento della foto. Riprova tra poco.'
-          : 'Failed to upload photo. Please try again.',
+          ? `Errore durante il caricamento della foto: ${detail}`
+          : `Failed to upload photo: ${detail}`,
       });
     } finally {
       setAvatarBusy(false);
@@ -198,17 +207,24 @@ export function PlayerProfileView({
     setAvatarMsg(null);
     setAvatarBusy(true);
     try {
-      await removeUserAvatar(profile.uid);
+      const res = await removeUserAvatar(profile.uid, lang);
+      if (!res.ok) {
+        setAvatarMsg({ type: 'err', text: res.error });
+        return;
+      }
       clearPlayerAvatarCache(profile.uid);
       onProfileUpdated?.({ photoUrl: undefined, avatarVersion: 0 });
       setAvatarMsg({
         type: 'ok',
         text: isIt ? 'Foto profilo rimossa.' : 'Profile photo removed.',
       });
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
       setAvatarMsg({
         type: 'err',
-        text: isIt ? 'Impossibile rimuovere la foto.' : 'Could not remove photo.',
+        text: isIt
+          ? `Impossibile rimuovere la foto: ${detail}`
+          : `Could not remove photo: ${detail}`,
       });
     } finally {
       setAvatarBusy(false);
@@ -451,14 +467,18 @@ export function PlayerProfileView({
 
             {avatarMsg && (
               <p
-                className={`mt-2.5 text-xs flex items-center gap-1.5 ${
-                  avatarMsg.type === 'ok' ? 'text-[#9FD668]' : 'text-[#F66D6A]'
+                className={`mt-2.5 text-xs flex items-start gap-1.5 ${
+                  avatarMsg.type === 'ok'
+                    ? 'text-[#9FD668]'
+                    : avatarMsg.type === 'warn'
+                      ? 'text-[#F2CB57]'
+                      : 'text-[#F66D6A]'
                 }`}
               >
                 {avatarMsg.type === 'ok' ? (
-                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  <Check className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 ) : (
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 )}
                 <span>{avatarMsg.text}</span>
               </p>

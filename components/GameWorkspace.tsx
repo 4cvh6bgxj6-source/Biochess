@@ -80,10 +80,7 @@ export function computePlayerQualityCounts(
     const m = moves[i];
     if (!m || m.color !== myColor) continue;
     const key = `${gameId}:${i}:${m.from}:${m.to}:${m.fen}`;
-    const q =
-      m.classification ??
-      enrichedByKey[key]?.classification ??
-      (isBotGame ? undefined : m.quality);
+    const q = m.classification ?? enrichedByKey[key]?.classification;
     if (!q) continue;
     if (q === 'inaccuracy' || q === 'neutral') counts.neutral += 1;
     else if (q === 'missed_win') counts.mistake += 1;
@@ -1200,10 +1197,25 @@ function MatchGameWorkspace({
     [game.id, game.isBotGame, game.moves, myColor, onlineClassByPly, showMoveAnalysis]
   );
 
+  const effectiveMovesForReview = useMemo(
+    () =>
+      game.moves.map((m, idx) => {
+        if (m.classification) return m;
+        const enriched = onlineClassByPly[`${game.id}:${idx}:${m.from}:${m.to}:${m.fen}`];
+        if (!enriched) return m;
+        return {
+          ...m,
+          classification: enriched.classification,
+          cpLoss: enriched.cpLoss,
+        };
+      }),
+    [game.id, game.moves, onlineClassByPly]
+  );
+
   const reviewData = useMemo(() => {
     if (!showMoveAnalysis) return null;
-    return computePostGameReview(game.moves, myColor);
-  }, [showMoveAnalysis, game.moves, myColor]);
+    return computePostGameReview(effectiveMovesForReview, myColor);
+  }, [showMoveAnalysis, effectiveMovesForReview, myColor]);
 
   const errorMoveIndices = useMemo(() => {
     if (!showMoveAnalysis) return [] as number[];
@@ -1304,7 +1316,9 @@ function MatchGameWorkspace({
     const execKey = `${game.id}:${game.moves.length}:${nextMove.from}:${nextMove.to}:${nextMove.promotion || ''}`;
     if (executingPremoveKeyRef.current === execKey) return;
 
-    const timer = setTimeout(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
       executingPremoveKeyRef.current = execKey;
       const rest = premoves.slice(1);
       try {
@@ -1329,9 +1343,11 @@ function MatchGameWorkspace({
       } catch {
         setPremoves([]);
       }
-    }, 0);
+    });
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+    };
   }, [
     isActive,
     isInspectingHistory,
@@ -2033,7 +2049,7 @@ function MatchGameWorkspace({
         opponentName={opponent.username}
         mode={(!game.isBotGame ? 'online' : isDummyTraining ? 'dummy' : 'bot') as GameOverMode}
         counts={myQualityCounts}
-        accuracyPct={reviewData?.accuracyPct ?? null}
+        accuracyPct={isOnlineAnalyzingNow ? null : (reviewData?.accuracyPct ?? null)}
         eloDelta={eloDeltaBadge}
         isAnalyzing={
           !game.isBotGame

@@ -6,27 +6,37 @@ import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/fi
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import fallbackConfig from '../firebase-applet-config.json';
 
+function envTrim(val: string | undefined): string {
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+const rawBucket =
+  envTrim(process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET) ||
+  envTrim(fallbackConfig.storageBucket);
+const normalizedBucket = rawBucket.replace(/^gs:\/\//, '').replace(/\/+$/, '');
+
 const firebaseConfig = {
-  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || fallbackConfig.apiKey,
-  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || fallbackConfig.authDomain,
-  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || fallbackConfig.projectId,
-  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || fallbackConfig.storageBucket,
+  apiKey: envTrim(process.env.NEXT_PUBLIC_FIREBASE_API_KEY) || fallbackConfig.apiKey,
+  authDomain: envTrim(process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN) || fallbackConfig.authDomain,
+  projectId: envTrim(process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID) || fallbackConfig.projectId,
+  storageBucket: normalizedBucket,
   messagingSenderId:
-    process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || fallbackConfig.messagingSenderId,
-  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID || fallbackConfig.appId,
-  ...(process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID || fallbackConfig.measurementId
+    envTrim(process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID) ||
+    fallbackConfig.messagingSenderId,
+  appId: envTrim(process.env.NEXT_PUBLIC_FIREBASE_APP_ID) || fallbackConfig.appId,
+  ...(envTrim(process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID) || fallbackConfig.measurementId
     ? {
         measurementId:
-          process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID || fallbackConfig.measurementId,
+          envTrim(process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID) ||
+          fallbackConfig.measurementId,
       }
     : {}),
 };
 
-const databaseId = (
-  process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID ||
-  fallbackConfig.firestoreDatabaseId ||
-  '(default)'
-).trim();
+const databaseId =
+  envTrim(process.env.NEXT_PUBLIC_FIREBASE_DATABASE_ID) ||
+  envTrim(fallbackConfig.firestoreDatabaseId) ||
+  '(default)';
 
 function initFirebaseApp(): FirebaseApp {
   if (getApps().length > 0) {
@@ -42,7 +52,9 @@ export const db: Firestore =
     ? getFirestore(app, databaseId)
     : getFirestore(app);
 export const auth: Auth = getAuth(app);
-export const storage: FirebaseStorage = getStorage(app);
+export const storage: FirebaseStorage = normalizedBucket
+  ? getStorage(app, `gs://${normalizedBucket}`)
+  : getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
